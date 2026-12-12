@@ -1,7 +1,7 @@
 {
   "name": "fit-web-tool",
   "version": "1.5.0",
-  "description": "Draw a running route on the map and generate Garmin FIT activity files (Keep campus run ready), with 1Hz simulated heart rate / cadence / power data",
+  "description": "Edit GPX routes, compare FIT activities and export clearly labeled simulated running samples in a local web app.",
   "main": "server.js",
   "type": "module",
   "license": "CC-BY-NC-SA-4.0",
@@ -11,7 +11,8 @@
   },
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "test": "node --test"
   },
   "dependencies": {
     "@garmin/fitsdk": "^21.178.0",

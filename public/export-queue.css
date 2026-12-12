@@ -1,0 +1,88 @@
+#exportProgress:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+  max-height: clamp(76px, 21dvh, 180px);
+  padding: 4px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-size: .875rem;
+  line-height: 1.45;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+#exportProgressText {
+  flex: 1 1 auto;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+#exportProgress button {
+  min-height: 34px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+#exportProgress button:hover { background: var(--subtle); }
+
+#exportProgress :is(#exportContinue, #exportRetry) {
+  color: var(--surface);
+  background: var(--ink);
+  border-color: var(--ink);
+}
+
+#exportProgress :is(#exportContinue, #exportRetry):hover {
+  background: var(--muted);
+  border-color: var(--muted);
+}
+
+#exportProgressBar {
+  appearance: none;
+  flex: 0 0 100%;
+  min-width: 0;
+  height: 5px;
+  border: 0;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--line);
+  accent-color: var(--ink);
+}
+
+#exportProgressBar::-webkit-progress-bar { background: var(--line); }
+#exportProgressBar::-webkit-progress-value { background: var(--ink); }
+#exportProgressBar::-moz-progress-bar { background: var(--ink); }
+
+#exportDownloadHint,
+#exportErrors {
+  flex: 0 0 100%;
+  min-width: 0;
+  color: var(--muted);
+}
+
+#exportErrors summary {
+  width: fit-content;
+  max-width: 100%;
+  padding-block: 3px;
+  cursor: pointer;
+}
+
+#exportErrors ul {
+  margin: 4px 0 0;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--subtle);
+  list-style: none;
+}
+
+#exportErrors li { padding-block: 6px; }
+#exportErrors li + li { border-top: 1px solid var(--line); }
+
+@container (max-width: 318px) {
+  #exportProgress:not([hidden]) { column-gap: 5px; }
+  #exportProgress button { padding-inline: 7px; }
+}

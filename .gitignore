@@ -15,3 +15,10 @@ desktop.ini
 
 # 用户本地轨迹（含个人常跑地点，不上传）
 route/
+*.fit
+*.gpx
+
+# 本地配置
+.env
+.env.*
+!.env.example

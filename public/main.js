@@ -1,4 +1,41 @@
-  // 限制地图显示范围（本工具面向国内校园跑场景）
+import { createFitInspector } from "./fit-inspector.js";
+import { MAX_ROUTE_POINTS, parseGpx, serializeGpx } from "./route-files.js";
+import { createRouteEditor, createDraftStore } from "./route-editor.js";
+import { createRouteSelection } from "./route-selection.js";
+import { createRouteLine, computeDistanceMeters, pointDistance, smoothPoints } from "./route-geometry.js";
+import { createRouteLibrary } from "./route-library.js";
+import { createRoutePlayback } from "./route-playback.js";
+import { createExportQueue } from "./export-queue.js";
+
+const PANEL_MODE_KEY = "fit_panel_mode";
+const SIDEBAR_WIDTH_KEY = "fit_sidebar_width";
+const preferences = {
+  getItem(key) {
+    try { return window.localStorage.getItem(key); } catch { return null; }
+  },
+  setItem(key, value) {
+    try { window.localStorage.setItem(key, value); return true; } catch { return false; }
+  },
+  removeItem(key) {
+    try { window.localStorage.removeItem(key); return true; } catch { return false; }
+  }
+};
+const SIDEBAR_MIN_W = 280;
+const SIDEBAR_MAX_W = 600;
+const startingPanelMode = preferences.getItem(PANEL_MODE_KEY) === "free" ? "free" : "docked";
+document.body.classList.toggle("panel-docked", startingPanelMode === "docked");
+
+function setSidebarWidth(width) {
+  const bounded = Math.max(SIDEBAR_MIN_W, Math.min(SIDEBAR_MAX_W, width));
+  document.documentElement.style.setProperty("--sidebar-w", bounded + "px");
+  return bounded;
+}
+
+// Leaflet 在创建时读取容器宽度。先恢复面板，第一笔就落在点击的位置。
+const storedWidth = parseInt(preferences.getItem(SIDEBAR_WIDTH_KEY), 10);
+if (Number.isFinite(storedWidth)) setSidebarWidth(storedWidth);
+
+// 限制地图显示范围（本工具面向国内校园跑场景）
 const chinaBounds = L.latLngBounds(
   L.latLng(3.86, 73.66),    // 西南角：南海
   L.latLng(53.55, 135.05)   // 东北角：黑龙江
@@ -12,25 +49,34 @@ const map = L.map("map", {
 }).setView([26.083719, 119.246678], 13);
 L.control.zoom({ position: "topright" }).addTo(map);
 
+function frameCoordinates(points) {
+  const bounds = L.latLngBounds(points);
+  if (!bounds.isValid()) return;
+  map.invalidateSize({ pan: false, animate: false });
+  map.setMaxBounds(chinaBounds.contains(bounds) ? chinaBounds : null);
+  map.fitBounds(bounds, { padding: [40, 40], maxZoom: 17, animate: false });
+}
+
+const fitInspector = createFitInspector({ map, L, Chart: window.Chart, frameCoordinates });
+const playback = createRoutePlayback({ map, L, Chart: window.Chart });
+
 // ===== 地图源注册表 =====
 // 只收录无坐标偏移的图源（WGS-84 / CGCS2000）：
 // 高德/腾讯等 GCJ-02 图源会让点下的坐标整体偏移数百米，不能用作轨迹绘制底图。
-// 天地图 Token：优先用用户保存的自定义 Token（localStorage），否则用内置公共 Token
-const TIANDITU_TK_DEFAULT = "502d67f7ee2b4e21acb3f506dc689d69";
 const TIANDITU_TK_KEY = "fit_tianditu_tk";
-let TIANDITU_TK = localStorage.getItem(TIANDITU_TK_KEY) || TIANDITU_TK_DEFAULT;
+let tiandituToken = preferences.getItem(TIANDITU_TK_KEY)?.trim() || "";
 const TIANDITU_ATTR = "© 天地图 GS (2025) 1508号 - 甲测资字11110974 | 数据来源: 自然资源部 & NavInfo";
 const TIANDITU_LOGO_PREFIX =
-  '<div style="text-align: right; margin-bottom: 4px;">' +
-  '<a href="https://www.tianditu.gov.cn" target="_blank" title="天地图tianditu.gov.cn" style="display: inline-block; line-height: 0;">' +
-  '<img src="https://www.tianditu.gov.cn/assets/logo-Tuu47PEg.svg" alt="天地图" style="height: 60px;">' +
+  '<div class="tianditu-mark">' +
+  '<a href="https://www.tianditu.gov.cn" target="_blank" rel="noopener noreferrer" title="天地图">' +
+  '<img src="https://www.tianditu.gov.cn/assets/logo-Tuu47PEg.svg" alt="天地图">' +
   '</a>' +
   '</div>';
 const LEAFLET_PREFIX = '<a href="https://leafletjs.com" title="A JavaScript library for interactive maps">Leaflet</a>';
 
 function tiandituLayer(code, maxNativeZoom) {
   return L.tileLayer(
-    `https://t{s}.tianditu.gov.cn/${code}_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=${code}&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk=${TIANDITU_TK}`,
+    `https://t{s}.tianditu.gov.cn/${code}_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=${code}&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk=${encodeURIComponent(tiandituToken)}`,
     {
       subdomains: ["0", "1", "2", "3", "4", "5", "6", "7"],
       minZoom: 5,
@@ -60,9 +106,9 @@ const MAP_SOURCES = {
   osm: {
     name: "OpenStreetMap",
     create: () => [
-      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
         maxZoom: 19,
-        attribution: "&copy; OpenStreetMap contributors"
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a>'
       })
     ]
   },
@@ -82,76 +128,100 @@ const MAP_SOURCES = {
 };
 
 const MAP_SOURCE_KEY = "fit_map_source";
+const mapSourceSelect = document.getElementById("mapSource");
+let pendingTianSource = null;
 let currentBaseLayers = [];
 let currentSourceId = null;
+const missingMapTiles = new Set();
 
-function switchMapSource(id, save = true) {
+function updateTileStatus() {
+  const status = document.getElementById("tileStatus");
+  if (!status) return;
+  const hasErrors = missingMapTiles.size > 0;
+  if (status.hidden === !hasErrors) return;
+  status.textContent = hasErrors ? "部分底图未能加载，可在「地图和坐标」中切换图源。" : "";
+  status.hidden = !hasErrors;
+}
+
+function onTileError(event) {
+  missingMapTiles.add(event.tile);
+  updateTileStatus();
+}
+
+function forgetTileError(event) {
+  if (missingMapTiles.delete(event.tile)) updateTileStatus();
+}
+
+function switchMapSource(id, save = true, refresh = false) {
+  if (!Object.hasOwn(MAP_SOURCES, id)) return;
   const source = MAP_SOURCES[id];
-  if (!source || id === currentSourceId) return;
+  if (source.tianditu && !tiandituToken) {
+    pendingTianSource = id;
+    mapSourceSelect.value = currentSourceId;
+    updateMessage("请先填写并保存天地图 Token，保存后会切换到所选图层。", true);
+    document.getElementById("tkInput").focus();
+    return;
+  }
+  pendingTianSource = null;
+  if (id === currentSourceId && !refresh) return;
   for (const layer of currentBaseLayers) {
+    layer.off("tileerror", onTileError);
+    layer.off("tileload tileunload", forgetTileError);
     map.removeLayer(layer);
   }
+  missingMapTiles.clear();
+  updateTileStatus();
   currentBaseLayers = source.create();
   for (const layer of currentBaseLayers) {
+    layer.on("tileerror", onTileError);
+    layer.on("tileload tileunload", forgetTileError);
     layer.addTo(map);
   }
   currentSourceId = id;
+  mapSourceSelect.value = id;
   // 天地图系列按其服务条款显示 logo 版权，其余图源恢复 Leaflet 默认前缀
   map.attributionControl.setPrefix(source.tianditu ? TIANDITU_LOGO_PREFIX : LEAFLET_PREFIX);
-  if (save) localStorage.setItem(MAP_SOURCE_KEY, id);
+  if (save) preferences.setItem(MAP_SOURCE_KEY, id);
 }
 
-// 瓦片加载失败提示（节流：5 秒内只提示一次，避免刷屏）
-let tileErrorNotified = false;
-map.on("tileerror", () => {
-  if (tileErrorNotified) return;
-  tileErrorNotified = true;
-  setTimeout(() => { tileErrorNotified = false; }, 5000);
-  updateMessage("当前地图源部分瓦片加载失败（多为网络原因），可尝试切换其他地图源", true);
-});
-
-// 恢复上次使用的地图源（无记录时用天地图矢量）
 {
-  const savedSource = localStorage.getItem(MAP_SOURCE_KEY);
-  switchMapSource(MAP_SOURCES[savedSource] ? savedSource : "tianditu_vec", false);
+  const savedSource = preferences.getItem(MAP_SOURCE_KEY);
+  const initialSource = Object.hasOwn(MAP_SOURCES, savedSource) ? savedSource : "tianditu_vec";
+  if (MAP_SOURCES[initialSource].tianditu && !tiandituToken) {
+    switchMapSource("osm", false);
+    pendingTianSource = initialSource;
+  } else {
+    switchMapSource(initialSource, false);
+  }
 }
 
-// 地图源下拉框联动
-const mapSourceSelect = document.getElementById("mapSource");
-if (mapSourceSelect) {
-  mapSourceSelect.value = currentSourceId;
-  mapSourceSelect.addEventListener("change", () => {
-    switchMapSource(mapSourceSelect.value);
-    updateMessage(`已切换地图源：${MAP_SOURCES[mapSourceSelect.value].name}`);
-  });
-}
+mapSourceSelect.addEventListener("change", () => {
+  switchMapSource(mapSourceSelect.value);
+  if (!pendingTianSource) updateMessage(`已切换地图源：${MAP_SOURCES[currentSourceId].name}`);
+});
 
 // ===== 天地图 Token 自助管理 =====
 // 保存到浏览器 localStorage：存一次，以后每次打开自动使用
 {
   const tkInput = document.getElementById("tkInput");
   const saveBtn = document.getElementById("saveTkBtn");
-  if (tkInput) tkInput.value = localStorage.getItem(TIANDITU_TK_KEY) || "";
+  tkInput.value = tiandituToken;
 
   function applyTianToken() {
     const val = tkInput.value.trim();
-    if (val) {
-      localStorage.setItem(TIANDITU_TK_KEY, val);
-      TIANDITU_TK = val;
-    } else {
-      localStorage.removeItem(TIANDITU_TK_KEY);
-      TIANDITU_TK = TIANDITU_TK_DEFAULT;
+    const saved = val ? preferences.setItem(TIANDITU_TK_KEY, val) : preferences.removeItem(TIANDITU_TK_KEY);
+    tiandituToken = val;
+    if (MAP_SOURCES[currentSourceId].tianditu) {
+      switchMapSource(val ? currentSourceId : "osm", true, true);
+    } else if (val && pendingTianSource) {
+      switchMapSource(pendingTianSource);
     }
-    // 若当前正用着天地图系图源，强制重建图层让新 Token 立即生效
-    if (currentSourceId && currentSourceId.startsWith("tianditu")) {
-      const keep = currentSourceId;
-      currentSourceId = null;
-      switchMapSource(keep, false);
-    }
-    if (val && !/^[0-9a-f]{32}$/i.test(val)) {
-      updateMessage("Token 已保存，但格式不像天地图密钥（应为 32 位十六进制），请到官网核对", true);
+    if (!saved) {
+      updateMessage("浏览器无法保存设置，本次修改只在当前页面生效", true);
+    } else if (val && !/^[0-9a-f]{32}$/i.test(val)) {
+      updateMessage("Token 已保存，格式与常见的 32 位十六进制密钥不同，请核对。", true);
     } else {
-      updateMessage(val ? "天地图 Token 已保存并生效（保存在本机浏览器中）" : "已清除自定义 Token，恢复内置公共 Token");
+      updateMessage(val ? "天地图 Token 已保存在本机浏览器中" : "已清除天地图 Token");
     }
   }
 
@@ -170,9 +240,15 @@ const USE_TEST_LOCATION = false;  // true = 测试模式，false = 真实定位
 
 const getLocationBtn = document.getElementById('getLocationBtn');
 if (getLocationBtn) {
+    const locationLabel = getLocationBtn.textContent.trim();
+    const finishLocation = () => {
+        getLocationBtn.disabled = false;
+        clearActionLoading(getLocationBtn);
+        getLocationBtn.textContent = locationLabel;
+    };
     getLocationBtn.addEventListener('click', () => {
         getLocationBtn.disabled = true;
-        getLocationBtn.textContent = '定位中...';
+        showActionLoading(getLocationBtn, '定位中');
         updateMessage('正在获取您的位置...');
 
         if (USE_TEST_LOCATION) {
@@ -203,16 +279,15 @@ if (getLocationBtn) {
 
                 map.setView([lat, lng], 15);
 
-                getLocationBtn.disabled = false;
-                getLocationBtn.textContent = '尝试获取当前位置';
+                finishLocation();
+                showActionConfirmation(getLocationBtn, '已定位');
                 updateMessage(`定位成功！精度约 ${accuracy} 米（测试模式）`);
             }, 500);
         } else {
             // 真实定位模式
             if (!navigator.geolocation) {
                 updateMessage('您的浏览器不支持定位功能', true);
-                getLocationBtn.disabled = false;
-                getLocationBtn.textContent = '尝试获取当前位置';
+                finishLocation();
                 return;
             }
 
@@ -243,8 +318,8 @@ if (getLocationBtn) {
 
                     map.setView([lat, lng], 15);
 
-                    getLocationBtn.disabled = false;
-                    getLocationBtn.textContent = '尝试获取当前位置';
+                    finishLocation();
+                    showActionConfirmation(getLocationBtn, '已定位');
                     updateMessage(`定位成功！精度约 ${accuracy.toFixed(0)} 米`);
                 },
                 (error) => {
@@ -264,8 +339,7 @@ if (getLocationBtn) {
 
                     updateMessage(errorMsg, true);
 
-                    getLocationBtn.disabled = false;
-                    getLocationBtn.textContent = '尝试获取当前位置';
+                    finishLocation();
                 },
                 {
                     enableHighAccuracy: true,
@@ -281,13 +355,39 @@ if (getLocationBtn) {
 // 定位到坐标按钮
 const goToCoordBtn = document.getElementById('goToCoordBtn');
 if (goToCoordBtn) {
+  const latInput = document.getElementById('startLat');
+  const lngInput = document.getElementById('startLng');
+  const setCoordinateValidity = (latValid, lngValid) => {
+    for (const [input, valid] of [[latInput, latValid], [lngInput, lngValid]]) {
+      if (valid) input.removeAttribute('aria-invalid');
+      else input.setAttribute('aria-invalid', 'true');
+    }
+  };
+  const clearCoordinateValidity = (event) => {
+    if (event.target === latInput || event.target === lngInput) {
+      event.target.removeAttribute('aria-invalid');
+    }
+  };
+  latInput?.addEventListener('input', clearCoordinateValidity);
+  lngInput?.addEventListener('input', clearCoordinateValidity);
+
   goToCoordBtn.addEventListener('click', () => {
-    const lat = parseFloat(document.getElementById('startLat')?.value);
-    const lng = parseFloat(document.getElementById('startLng')?.value);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-      updateMessage('请输入有效的纬度和经度', true);
+    const lat = readNumericValue(latInput?.value);
+    const lng = readNumericValue(lngInput?.value);
+    const latValid = Number.isFinite(lat) && Math.abs(lat) <= 90;
+    const lngValid = Number.isFinite(lng) && Math.abs(lng) <= 180;
+    if (!latValid || !lngValid) {
+      setCoordinateValidity(latValid, lngValid);
+      const invalidInput = latValid ? lngInput : latInput;
+      invalidInput?.focus();
+      shakeInvalidInput(invalidInput);
+      const hasNumber = Number.isFinite(lat) && Number.isFinite(lng);
+      updateMessage(hasNumber
+        ? '纬度须在 −90 至 90 之间，经度须在 −180 至 180 之间'
+        : '请输入有效的纬度和经度', true);
       return;
     }
+    setCoordinateValidity(true, true);
     if (currentLocationMarker) {
       map.removeLayer(currentLocationMarker);
     }
@@ -304,6 +404,7 @@ if (goToCoordBtn) {
       `经度: ${lng.toFixed(6)}`
     ).openPopup();
     map.setView([lat, lng], 16);
+    showActionConfirmation(goToCoordBtn, '已定位');
     updateMessage(`已定位到坐标 (${lat.toFixed(6)}, ${lng.toFixed(6)})`);
   });
 }
@@ -311,7 +412,7 @@ if (goToCoordBtn) {
 
 const weightInput = document.getElementById("weightInput");
 
-const savedWeight = localStorage.getItem("fit_weight");
+const savedWeight = preferences.getItem("fit_weight");
 
 weightInput.value = savedWeight ? savedWeight : 65;
 
@@ -320,23 +421,77 @@ weightInput.addEventListener("change", () => {
   if (!Number.isFinite(v)) v = 65;
   v = Math.max(30, Math.min(150, v));
   weightInput.value = v;
-  localStorage.setItem("fit_weight", v);
+  preferences.setItem("fit_weight", v);
 });
 
-let routePoints = [];
-let polyline = null;
-let paceChart = null;
-let hrChart = null;
-let cadenceChart = null;
-let previewData = null;
-let previewTimer = null;
-let previewIndex = 0;
-let previewMarker = null;
+const editor = createRouteEditor();
+const draftStore = createDraftStore({
+  getItem: key => window.localStorage.getItem(key),
+  setItem: (key, value) => window.localStorage.setItem(key, value),
+  removeItem: key => window.localStorage.removeItem(key),
+});
+const draftStatus = document.getElementById("draftStatus");
+const draftWarning = document.getElementById("draftWarning");
+let backupFailed = false;
+let routeDistanceMeters = 0;
+const drawRouteLine = createRouteLine(map, L);
+let otherSegmentsLayer = null;
+let displayedSegment = null;
+let routeStartMarker = null;
+let routeEndMarker = null;
+let routeImportVersion = 0;
+let routeDraftTimer = null;
+let editingRoutePoints = false;
+let routeEditIndex = 0;
+let routeEditMarker = null;
+let previewPayload = null;
+let previewRequest = null;
+const previewBtn = document.getElementById("previewBtn");
+const previewLabel = previewBtn?.textContent ?? "预览曲线";
+let previewConfirmationTimer;
+
+function resetPreviewButtonState() {
+  clearTimeout(previewConfirmationTimer);
+  delete previewBtn?.dataset.state;
+  if (previewBtn) previewBtn.textContent = previewLabel;
+}
+
+function showPreviewConfirmation() {
+  resetPreviewButtonState();
+  previewBtn.dataset.state = "done";
+  previewBtn.textContent = "已预览";
+  previewConfirmationTimer = setTimeout(resetPreviewButtonState, 1600);
+}
+
+function readNumericValue(value) {
+  if (typeof value === "number") return value;
+  if (typeof value === "string" && value.trim() !== "") return Number(value);
+  return NaN;
+}
+
+function isValidCoordinate(lat, lng) {
+  return Number.isFinite(lat) && Math.abs(lat) <= 90 &&
+    Number.isFinite(lng) && Math.abs(lng) <= 180;
+}
 
 function updateMessage(text, isError = false) {
   const el = document.getElementById("message");
-  el.textContent = text || "";
+  const nextText = text || "";
+  const textChanged = el.textContent !== nextText;
+  const stateChanged = el.classList.contains("error") !== isError;
+  if (textChanged) el.textContent = nextText;
   el.className = "message" + (isError ? " error" : "");
+  el.dataset.state = nextText ? (isError ? "error" : "status") : "";
+  if (isError && (textChanged || stateChanged) && typeof el.animate === "function" &&
+      !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    el.animate([
+      { translate: "0 0" },
+      { translate: "-7px 0" },
+      { translate: "6px 0" },
+      { translate: "-4px 0" },
+      { translate: "0 0" },
+    ], { duration: 360, easing: "ease-out" });
+  }
 }
 
 function downloadBlob(blob, filename) {
@@ -351,31 +506,53 @@ function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function haversineDistance(lat1, lon1, lat2, lon2) {
-  const R = 6371000;
-  const toRad = (d) => (d * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(lat1)) *
-      Math.cos(toRad(lat2)) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
+const actionConfirmations = new WeakMap();
+
+function clearActionConfirmation(button) {
+  const pending = actionConfirmations.get(button);
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  actionConfirmations.delete(button);
+  button.classList.remove("action-confirmed");
+  delete button.dataset.state;
+  button.textContent = pending.originalLabel;
 }
 
-function computeDistanceMeters(points) {
-  if (!points || points.length < 2) return 0;
-  let total = 0;
-  for (let i = 1; i < points.length; i++) {
-    total += haversineDistance(
-      points[i - 1].lat, points[i - 1].lng,
-      points[i].lat, points[i].lng
-    );
-  }
-  return total;
+function showActionConfirmation(button, label, duration = 1600) {
+  const pending = actionConfirmations.get(button);
+  clearActionConfirmation(button);
+  const originalLabel = pending?.originalLabel ?? button.textContent.trim();
+  button.classList.add("action-confirmed");
+  button.dataset.state = "done";
+  button.textContent = label;
+  const timer = setTimeout(() => {
+    clearActionConfirmation(button);
+  }, duration);
+  actionConfirmations.set(button, { originalLabel, timer });
+}
+
+function showActionLoading(button, label) {
+  clearActionConfirmation(button);
+  button.classList.add("action-loading");
+  button.textContent = label;
+}
+
+function clearActionLoading(button) {
+  button.classList.remove("action-loading");
+  const pending = actionConfirmations.get(button);
+  if (pending) button.textContent = pending.originalLabel;
+}
+
+function shakeInvalidInput(input) {
+  if (!input || typeof input.animate !== "function" ||
+      matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  input.animate([
+    { translate: "0 0" },
+    { translate: "-6px 0" },
+    { translate: "5px 0" },
+    { translate: "-3px 0" },
+    { translate: "0 0" },
+  ], { duration: 360, easing: "ease-out" });
 }
 
 // ===== 轨迹平滑（Catmull-Rom 样条）=====
@@ -385,114 +562,378 @@ function getSmoothness() {
 }
 
 function setSmoothness(val) {
-  const v = Math.max(0, Math.round(val));
+  const v = Math.max(0, Math.min(20, Math.round(val)));
   const slider = document.getElementById("smoothness");
   const num = document.getElementById("smoothnessNum");
   if (slider) slider.value = v;
   if (num) num.value = v;
 }
 
-function smoothPoints(points, smoothness) {
-  if (!points || points.length < 3 || smoothness <= 0) return points || [];
-  const n = points.length;
-  let segmentsPerEdge = Math.max(1, Math.round(smoothness));
-  // 限制总点数，避免超出服务器请求体上限（5MB）
-  const maxTotalPoints = 5000;
-  const maxSegments = Math.floor(maxTotalPoints / Math.max(1, n - 1));
-  segmentsPerEdge = Math.min(segmentsPerEdge, Math.max(1, maxSegments));
-
-  const result = [{ lat: points[0].lat, lng: points[0].lng }];
-  for (let i = 0; i < n - 1; i++) {
-    const p0 = points[i - 1] || points[i];
-    const p1 = points[i];
-    const p2 = points[i + 1];
-    const p3 = points[i + 2] || points[i + 1];
-    for (let j = 1; j <= segmentsPerEdge; j++) {
-      const t = j / segmentsPerEdge;
-      const t2 = t * t;
-      const t3 = t2 * t;
-      const lat = 0.5 * (
-        (2 * p1.lat) +
-        (-p0.lat + p2.lat) * t +
-        (2 * p0.lat - 5 * p1.lat + 4 * p2.lat - p3.lat) * t2 +
-        (-p0.lat + 3 * p1.lat - 3 * p2.lat + p3.lat) * t3
-      );
-      const lng = 0.5 * (
-        (2 * p1.lng) +
-        (-p0.lng + p2.lng) * t +
-        (2 * p0.lng - 5 * p1.lng + 4 * p2.lng - p3.lng) * t2 +
-        (-p0.lng + 3 * p1.lng - 3 * p2.lng + p3.lng) * t3
-      );
-      result.push({ lat, lng });
-    }
-  }
-  return result;
-}
-
 function getEffectivePoints() {
-  return smoothPoints(routePoints, getSmoothness());
+  return smoothPoints(editor.points, getSmoothness());
 }
 
-function redrawPolyline() {
-  const effective = getEffectivePoints();
-  if (effective.length > 0) {
-    if (polyline) {
-      polyline.setLatLngs(effective);
+function readRouteLapCount(value = document.getElementById("lapCount")?.value) {
+  const laps = readNumericValue(value);
+  return laps >= 1 && laps <= 500 ? laps : NaN;
+}
+
+const routeSegmentSelect = document.getElementById("routeSegment");
+const routeEditInput = document.getElementById("routeEditPoint");
+const routeEditButton = document.getElementById("editRouteBtn");
+
+function syncRouteSegments() {
+  editingRoutePoints = false;
+  routeEditIndex = 0;
+  const { segments, active } = editor;
+  document.getElementById("routeSegmentGroup").hidden = segments.length <= 1;
+  routeSegmentSelect.replaceChildren(...segments.map((_, position) => {
+    return new Option(`第 ${position + 1} 段`, String(position));
+  }));
+  routeSegmentSelect.value = String(active);
+}
+
+function routePointCount(segments) {
+  return segments.reduce((count, segment) => count + segment.length, 0);
+}
+
+function parseRoutePoints(points) {
+  if (!Array.isArray(points) || points.length > MAX_ROUTE_POINTS) {
+    throw new Error(`轨迹点数量无效（上限 ${MAX_ROUTE_POINTS} 个）`);
+  }
+  return points.map(point => {
+    const lat = readNumericValue(Array.isArray(point) ? point[0] : point?.lat);
+    const lng = readNumericValue(Array.isArray(point) ? point[1] : point?.lng);
+    if (!isValidCoordinate(lat, lng)) throw new Error("存在无效或超出范围的经纬度坐标");
+
+    const normalized = { lat, lng };
+    if (Number.isFinite(point?.ele)) normalized.ele = point.ele;
+    if (typeof point?.time === "string" && Number.isFinite(Date.parse(point.time))) normalized.time = point.time;
+    return normalized;
+  });
+}
+
+function routeSnapshot() {
+  return {
+    version: 1, segments: editor.segments, activeSegment: editor.active,
+    lapCount: readRouteLapCount() || 1, smoothness: getSmoothness()
+  };
+}
+
+function reportDraftProblem(text) {
+  draftWarning.hidden = !text;
+  draftWarning.textContent = text;
+}
+
+function rememberRoute() {
+  if (!editor.segments.some(segment => segment.length)) return;
+  try {
+    draftStore.remember(routeSnapshot());
+    backupFailed = false;
+  } catch {
+    backupFailed = true;
+    reportDraftProblem("旧草稿仅能在本页恢复。关闭页面前请在路线库中另存。");
+  }
+}
+
+function flushRouteDraft() {
+  clearTimeout(routeDraftTimer);
+  routeDraftTimer = null;
+  try {
+    draftStore.write(routeSnapshot());
+    draftStatus.textContent = editor.segments.some(segment => segment.length) ? "草稿已存" : "";
+    if (!backupFailed) reportDraftProblem("");
+  } catch {
+    draftStatus.textContent = "未保存";
+    reportDraftProblem("浏览器无法保存草稿。请在关闭页面前导出 GPX 备份。");
+  }
+}
+
+function loadSnapshot(draft, restoring = false) {
+  if (draft?.version !== 1 || !Array.isArray(draft.segments) || !draft.segments.length) {
+    throw new Error("路线格式无法读取");
+  }
+  const segments = draft.segments.map(parseRoutePoints);
+  const count = routePointCount(segments);
+  if (!count || count > MAX_ROUTE_POINTS) throw new Error("路线点数无效");
+  const index = Number.isInteger(draft.activeSegment) && segments[draft.activeSegment] ? draft.activeSegment : 0;
+  if (!restoring) rememberRoute();
+  editor.replace(segments, index);
+  syncRouteSegments();
+  document.getElementById("lapCount").value = readRouteLapCount(draft.lapCount) || 1;
+  setSmoothness(Number.isFinite(draft.smoothness) ? draft.smoothness : 0);
+  if (!restoring) updateRoute();
+  frameCoordinates(segments.flat());
+}
+
+function restoreRouteDraft() {
+  try {
+    const draft = draftStore.read();
+    if (!draft) return;
+    loadSnapshot(draft, true);
+    draftStatus.textContent = "草稿已存";
+    updateMessage("已恢复路线草稿");
+  } catch {
+    reportDraftProblem("未能读取本机草稿。请检查浏览器存储权限或打开已保存的路线。");
+  }
+}
+
+window.addEventListener("pagehide", () => {
+  if (routeDraftTimer !== null) flushRouteDraft();
+});
+
+function refreshRouteActions() {
+  const hasRoute = editor.points.length >= 2 && routeDistanceMeters > 0;
+  const hasAnyPoints = editor.segments.some(segment => segment.length > 0);
+  document.getElementById("undoPoint").disabled = !editor.canUndo;
+  document.getElementById("redoPoint").disabled = !editor.canRedo;
+  for (const id of ["clearRoute", "exportRouteBtn", "exportGpxBtn", "previewBtn", "generateFit"]) {
+    const button = document.getElementById(id);
+    if (!button) continue;
+    if (id === "clearRoute" || id === "exportGpxBtn") {
+      button.disabled = !hasAnyPoints;
     } else {
-      polyline = L.polyline(effective, { color: "#111111", weight: 3 }).addTo(map);
+      button.disabled = !hasRoute || Boolean(previewRequest) ||
+        (id === "generateFit" && button.dataset.busy === "true");
     }
-  } else {
-    if (polyline) {
-      map.removeLayer(polyline);
-      polyline = null;
+    if (id === "previewBtn") {
+      button.setAttribute("aria-busy", String(Boolean(previewRequest)));
+    }
+    if (id === "generateFit" && !hasRoute && button.hasAttribute("data-exported")) {
+      clearExportConfirmation();
     }
   }
 }
 
-function updateDistanceInfo() {
-  const el = document.getElementById("distanceInfo");
-  if (!el) return;
-  const effective = getEffectivePoints();
-  if (!effective || effective.length < 2) {
-    el.textContent = "总距离约：0 公里";
+function applyRoutePointEdit(index, deleteCount, ...points) {
+  editor.edit(index, deleteCount, points);
+  routeEditIndex = Math.min(index, editor.points.length - 1);
+  updateRoute();
+}
+
+const routeFeedbackIcon = L.divIcon({
+  className: "route-point-feedback",
+  iconSize: [32, 32],
+  html: '<span aria-hidden="true"></span>',
+});
+
+function showRoutePointFeedback(point) {
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches || !Element.prototype.animate) return;
+  const marker = L.marker(point, {
+    icon: routeFeedbackIcon,
+    interactive: false,
+    keyboard: false,
+  }).addTo(map);
+  // Animate the ring inside the marker so Leaflet retains control of its position.
+  const animation = marker.getElement().firstElementChild.animate([
+    { transform: "scale(.5)", opacity: 1, easing: "cubic-bezier(.16, 1, .3, 1)" },
+    { transform: "scale(.85)", opacity: .8, offset: .38, easing: "ease-out" },
+    { transform: "scale(1.1)", opacity: 0 },
+  ], { duration: 400 });
+  const removeMarker = () => marker.remove();
+  void animation.finished.then(removeMarker, removeMarker);
+}
+
+const selection = createRouteSelection({
+  map, leaflet: L, editor, distance: pointDistance, notify: updateMessage,
+  selectPoint(index) {
+    routeEditIndex = index;
+    renderRouteEditPoint();
+  },
+  onChange(index, message) {
+    routeEditIndex = index;
+    updateRoute();
+    updateMessage(message);
+  },
+});
+
+function renderRouteEditPoint() {
+  const routePoints = editor.points;
+  selection.reset();
+  if (routeEditMarker) map.removeLayer(routeEditMarker);
+  routeEditMarker = null;
+  if (!routePoints.length) editingRoutePoints = false;
+  routeEditButton.disabled = !routePoints.length;
+  routeEditButton.setAttribute("aria-pressed", String(editingRoutePoints));
+  document.getElementById("routeEditControls").hidden = !editingRoutePoints;
+  if (!editingRoutePoints) return;
+
+  routeEditIndex = Math.max(0, Math.min(routeEditIndex, routePoints.length - 1));
+  const index = routeEditIndex;
+  const point = routePoints[index];
+  routeEditInput.max = String(routePoints.length);
+  routeEditInput.value = String(index + 1);
+  const marker = L.marker(point, {
+    icon: L.divIcon({ className: "route-edit-marker", iconSize: [16, 16], iconAnchor: [8, 8] }),
+    title: `拖动第 ${index + 1} 个路线点`,
+    alt: `拖动第 ${index + 1} 个路线点`,
+    draggable: true,
+    zIndexOffset: 1000,
+    bubblingMouseEvents: false,
+  }).addTo(map);
+  routeEditMarker = marker;
+  marker.on("dragend", () => {
+    if (routeEditMarker !== marker) return;
+    const { lat, lng } = marker.getLatLng().wrap();
+    if (!isValidCoordinate(lat, lng) || lat === point.lat && lng === point.lng) return;
+    applyRoutePointEdit(index, 1, { lat, lng });
+  });
+}
+
+function editAtMapLocation(lat, lng) {
+  const routePoints = editor.points;
+  const location = map.latLngToLayerPoint([lat, lng]);
+  const projected = routePoints.map(point => map.latLngToLayerPoint(point));
+  let pointIndex = -1;
+  let distance = 10;
+  for (let index = 0; index < projected.length; index++) {
+    const gap = location.distanceTo(projected[index]);
+    if (gap > distance) continue;
+    distance = gap;
+    pointIndex = index;
+  }
+  if (pointIndex >= 0) {
+    routeEditIndex = pointIndex;
+    renderRouteEditPoint();
     return;
   }
-  const baseMeters = computeDistanceMeters(effective);
-  const baseKm = baseMeters / 1000;
-  const lapInput = document.getElementById("lapCount");
-  const laps = Math.max(1, parseInt(lapInput?.value, 10) || 1);
-  const totalKm = baseKm * laps;
-  const baseStr = baseKm.toFixed(2);
-  const totalStr = totalKm.toFixed(2);
-  if (laps > 1) {
-    el.textContent = `总距离约：${totalStr} 公里（基础：${baseStr} 公里 × ${laps} 圈）`;
-  } else {
-    el.textContent = `总距离约：${baseStr} 公里`;
+
+  let insertAt = -1;
+  distance = 14;
+  for (let index = 1; index < projected.length; index++) {
+    const gap = L.LineUtil.pointToSegmentDistance(location, projected[index - 1], projected[index]);
+    if (gap > distance) continue;
+    distance = gap;
+    insertAt = index;
   }
+  if (insertAt >= 0 && routePointCount(editor.segments) < MAX_ROUTE_POINTS) {
+    const point = { lat, lng };
+    applyRoutePointEdit(insertAt, 0, point);
+    showRoutePointFeedback(point);
+  }
+}
+
+function redrawRoute() {
+  const routePoints = editor.points;
+  const points = getEffectivePoints();
+  const first = points[0];
+  const laps = readRouteLapCount() || 1;
+  const { distance, end } = drawRouteLine(routePoints, points, laps, editingRoutePoints);
+  routeDistanceMeters = distance;
+  if (displayedSegment !== routePoints) {
+    displayedSegment = routePoints;
+    otherSegmentsLayer?.remove();
+    const otherSegments = editor.segments.filter(segment => segment !== routePoints && segment.length > 1);
+    otherSegmentsLayer = otherSegments.length
+      ? L.polyline(otherSegments, { color: "#737b82", weight: 3, dashArray: "5 5", interactive: false }).addTo(map)
+      : null;
+    otherSegmentsLayer?.bringToBack();
+  }
+  const sharedEndpoint = points.length >= 2 && pointDistance(first, end) < 0.01;
+  routeStartMarker = drawEndpoint(routeStartMarker, first, 7, "#096574");
+  routeEndMarker = drawEndpoint(routeEndMarker, points.length >= 2 ? end : null, sharedEndpoint ? 4 : 6, "#18181b");
+  document.getElementById("distanceInfo").textContent = (routeDistanceMeters / 1000).toFixed(2);
+  const pointCount = document.getElementById("routePointCount");
+  if (pointCount) pointCount.textContent = String(routePoints.length);
+  renderRouteEditPoint();
+  document.getElementById("mapHelp").textContent = editingRoutePoints ? "选点拖动，点击线段插点。可框选或输入点号测距。"
+    : routePoints.length === 0 ? "点击地图放置起点，再点击连接路线。"
+    : routePoints.length === 1 ? "起点已放好，点击下一处连接路线。" : "点击地图可继续延长路线。";
+  refreshRouteActions();
+}
+
+function drawEndpoint(marker, point, radius, fillColor) {
+  if (!point) {
+    marker?.remove();
+    return null;
+  }
+  if (marker) return marker.setLatLng(point).setRadius(radius).bringToFront();
+  return L.circleMarker(point, {
+    radius, color: "#fff", weight: 2, fillColor, fillOpacity: 1, interactive: false
+  }).addTo(map);
+}
+
+function updateRoute() {
+  routeImportVersion++;
+  invalidatePreview();
+  redrawRoute();
+  clearTimeout(routeDraftTimer);
+  draftStatus.textContent = "保存中";
+  routeDraftTimer = setTimeout(flushRouteDraft, 160);
 }
 
 map.on("click", (e) => {
-  routePoints.push({ lat: e.latlng.lat, lng: e.latlng.lng });
-  redrawPolyline();
-  updateMessage(`已添加点数：${routePoints.length}`);
-  updateDistanceInfo();
+  const { lat, lng } = e.latlng.wrap();
+  if (!isValidCoordinate(lat, lng)) return;
+  if (editingRoutePoints) return editAtMapLocation(lat, lng);
+  if (routePointCount(editor.segments) >= MAX_ROUTE_POINTS) {
+    updateMessage(`轨迹点已达到 ${MAX_ROUTE_POINTS} 个上限`, true);
+    return;
+  }
+  const last = editor.points.at(-1);
+  if (last?.lat === lat && last.lng === lng) return;
+  const point = { lat, lng };
+  applyRoutePointEdit(editor.points.length, 0, point);
+  showRoutePointFeedback(point);
+  updateMessage(`已添加点数：${editor.points.length}`);
 });
 
-const undoBtn = document.getElementById("undoPoint");
-undoBtn.addEventListener("click", () => {
-  if (routePoints.length === 0) return;
-  routePoints.pop();
-  redrawPolyline();
-  updateMessage(routePoints.length > 0 ? `已撤销，剩余 ${routePoints.length} 个点` : "轨迹已清空");
-  updateDistanceInfo();
+routeSegmentSelect.addEventListener("change", () => {
+  editor.select(Number(routeSegmentSelect.value));
+  editingRoutePoints = false;
+  routeEditIndex = 0;
+  updateRoute();
+  if (editor.points.length) frameCoordinates(editor.points);
+});
+
+routeEditButton.addEventListener("click", () => {
+  editingRoutePoints = !editingRoutePoints;
+  redrawRoute();
+});
+
+routeEditInput.addEventListener("change", () => {
+  if (Number.isInteger(routeEditInput.valueAsNumber)) routeEditIndex = routeEditInput.valueAsNumber - 1;
+  renderRouteEditPoint();
+});
+
+function moveThroughHistory(redo) {
+  const previous = editor.segments;
+  if (!(redo ? editor.redo() : editor.undo())) return;
+  if (previous !== editor.segments) syncRouteSegments();
+  if (editor.points.length && !map.getBounds().contains(L.latLngBounds(editor.points))) {
+    frameCoordinates(editor.points);
+  }
+  updateRoute();
+  updateMessage(`${redo ? "已重做" : "已撤销"} · 当前路段 ${editor.points.length} 个点`);
+}
+
+document.getElementById("undoPoint").addEventListener("click", () => moveThroughHistory(false));
+document.getElementById("redoPoint").addEventListener("click", () => moveThroughHistory(true));
+document.addEventListener("keydown", event => {
+  if (event.defaultPrevented || event.altKey || !(event.ctrlKey || event.metaKey)) return;
+  if (event.target.closest("input, textarea, select, [contenteditable], dialog") || document.querySelector("dialog[open]")) return;
+  const key = event.key.toLowerCase();
+  if (key !== "z" && key !== "y") return;
+  event.preventDefault();
+  moveThroughHistory(key === "y" || event.shiftKey);
 });
 
 const clearBtn = document.getElementById("clearRoute");
 clearBtn.addEventListener("click", () => {
-  routePoints = [];
-  redrawPolyline();
-  updateMessage("轨迹已清除");
-  updateDistanceInfo();
+  rememberRoute();
+  editor.clear();
+  syncRouteSegments();
+  updateRoute();
+  updateMessage("已清空全部路段，可撤销");
+});
+
+createRouteLibrary({
+  getSnapshot: () => structuredClone(routeSnapshot()),
+  loadSnapshot: snapshot => loadSnapshot(snapshot),
+  getPrevious() {
+    try { return draftStore.previous(); } catch { return null; }
+  },
+  notify: updateMessage,
 });
 
 function dateToLocalInputValue(d) {
@@ -501,48 +942,24 @@ function dateToLocalInputValue(d) {
   return local.toISOString().slice(0, 16);
 }
 
-function randomPaceSeconds() {
-  const fastMin = parseInt(document.getElementById("paceFastMin")?.value, 10);
-  const fastSec = parseInt(document.getElementById("paceFastSec")?.value, 10);
-  const slowMin = parseInt(document.getElementById("paceSlowMin")?.value, 10);
-  const slowSec = parseInt(document.getElementById("paceSlowSec")?.value, 10);
-
-  // 转换为总秒数/km（真实秒）
-  const fastTotalSec = (Number.isFinite(fastMin) ? fastMin : 8) * 60 +
-    (Number.isFinite(fastSec) ? fastSec : 0);
-  const slowTotalSec = (Number.isFinite(slowMin) ? slowMin : 9) * 60 +
-    (Number.isFinite(slowSec) ? slowSec : 36);
-
-  const lo = Math.min(fastTotalSec, slowTotalSec);
-  const hi = Math.max(fastTotalSec, slowTotalSec);
-  return lo + Math.random() * (hi - lo);
+function readPaceSeconds(minutesInput, secondsInput) {
+  const minutes = minutesInput.valueAsNumber;
+  const seconds = secondsInput.valueAsNumber;
+  const pace = minutes * 60 + seconds;
+  if (!Number.isInteger(minutes) || !Number.isInteger(seconds) ||
+      minutes < 0 || seconds < 0 || seconds > 59 || pace < 90 || pace > 1800) {
+    return null;
+  }
+  return pace;
 }
 
-function getRandomTimeInInterval(baseDate, dayOffset) {
-  const minTimeVal = document.getElementById("startTimeMin")?.value || "06:00";
-  const maxTimeVal = document.getElementById("startTimeMax")?.value || "08:00";
-
-  const [minH, minM] = minTimeVal.split(":").map(Number);
-  const [maxH, maxM] = maxTimeVal.split(":").map(Number);
-
-  const lo = (Number.isFinite(minH) ? minH : 6) * 60 + (Number.isFinite(minM) ? minM : 0);
-  const hi = (Number.isFinite(maxH) ? maxH : 8) * 60 + (Number.isFinite(maxM) ? maxM : 0);
-
-  // 支持跨夜区间（如 22:00~02:00）：若 hi<lo，把上限延到次日再随机，最后回绕到一天内
-  let spanLo = lo;
-  let spanHi = hi;
-  if (spanHi < spanLo) spanHi += 24 * 60;
-
-  const randomTotalMin = spanLo + Math.random() * (spanHi - spanLo);
-  const nextDay = randomTotalMin >= 24 * 60 ? 1 : 0;
-  const dayMin = randomTotalMin % (24 * 60);
-  const hour = Math.floor(dayMin / 60);
-  const minute = Math.floor(dayMin % 60);
-  const second = Math.floor(Math.random() * 60);
-
-  const d = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate(), hour, minute, second);
-  d.setDate(d.getDate() + dayOffset + nextDay);
-  return d;
+function getRandomTimeInInterval(earliest, latest) {
+  const minutesPerDay = 24 * 60;
+  const end = latest < earliest ? latest + minutesPerDay : latest;
+  const minuteOfDay = (earliest + Math.floor(Math.random() * (end - earliest + 1))) % minutesPerDay;
+  const hour = String(Math.floor(minuteOfDay / 60)).padStart(2, "0");
+  const minute = String(minuteOfDay % 60).padStart(2, "0");
+  return `${hour}:${minute}`;
 }
 
 function shuffleArray(arr) {
@@ -554,14 +971,13 @@ function shuffleArray(arr) {
   return a;
 }
 
-function varyRoutePoints(points, variationPct, minKm, maxKm) {
+function varyRoutePoints(points, variationPct, minKm, maxKm, fraction) {
   // 对基础轨迹做随机缩放，保持路线形状基本不变
   // 距离围绕基础值在 ±variationPct% 内波动，再用 minKm/maxKm 做绝对上下限
   const baseDist = computeDistanceMeters(points);
   const baseKm = baseDist / 1000;
   if (baseKm <= 0) return points.map(p => ({ lat: p.lat, lng: p.lng }));
 
-  // 上下限一致性：上限低于下限时抬到下限（保下限优先），0 表示不限
   const loKm = minKm > 0 ? minKm : 0;
   const hiKm = maxKm > 0 ? maxKm : Infinity;
 
@@ -571,14 +987,10 @@ function varyRoutePoints(points, variationPct, minKm, maxKm) {
   let lo = Math.max(loKm, baseKm * (1 - range));
   let hi = Math.min(hiKm, baseKm * (1 + range));
   if (hi < lo) {
-    // 上下限与随机幅度冲突时，优先满足 km 上下限
-    lo = loKm;
-    hi = hiKm === Infinity ? baseKm * (1 + range) : hiKm;
-    if (hi < lo) hi = lo * 1.05;
+    lo = hi = Math.min(hiKm, Math.max(loKm, baseKm));
   }
-  if (hi - lo < 0.01) hi = lo + 0.01; // 防退化：避免多份文件完全相同
 
-  const targetKm = lo + Math.random() * (hi - lo);
+  const targetKm = lo + fraction * (hi - lo);
   const targetDist = targetKm * 1000;
   const distScale = targetDist / baseDist;
 
@@ -591,71 +1003,104 @@ function varyRoutePoints(points, variationPct, minKm, maxKm) {
   return result;
 }
 
-// 导出/预览共用的轨迹点获取：应用平滑，并在勾选"随机增减公里数"时做随机缩放
-function getPointsForExport() {
-  let points = getEffectivePoints();
-  if (document.getElementById("randomDistance")?.checked) {
-    const variation = parseFloat(document.getElementById("distanceVariation")?.value) || 5;
-    const minKm = parseFloat(document.getElementById("minKm")?.value) || 0;
-    const maxKm = parseFloat(document.getElementById("maxKm")?.value) || 0;
-    points = varyRoutePoints(points, variation, minKm, maxKm);
+function activityInputs() {
+  const points = getEffectivePoints().map(({lat, lng}) => ({lat, lng}));
+  if (points.length < 2 || computeDistanceMeters(points) <= 0) {
+    throw new Error("请至少在地图上选择两个点形成轨迹");
   }
-  return points;
+  const number = id => document.getElementById(id).valueAsNumber;
+  const hrRest = number("hrRest");
+  const hrMax = number("hrMax");
+  const weightKg = number("weightInput");
+  const lapCount = readRouteLapCount();
+  if (!Number.isFinite(lapCount)) throw new Error("圈数须在 1 至 500 之间");
+  if (![hrRest, hrMax].every(Number.isInteger) || hrRest >= hrMax || hrRest < 20 || hrMax > 250) {
+    throw new Error("静息心率需小于最大心率，且两者须为 20 至 250 之间的整数");
+  }
+  if (!(weightKg >= 30 && weightKg <= 150)) throw new Error("体重须在 30 至 150 千克之间");
+  const vary = document.getElementById("randomDistance").checked;
+  const variation = number("distanceVariation");
+  const minKm = number("minKm");
+  const maxKm = number("maxKm");
+  if (vary && (!(variation >= 1 && variation <= 50) || !(minKm >= 0 && maxKm >= 0) || maxKm > 0 && maxKm < minKm)) {
+    throw new Error("请检查距离幅度和上下限，最高公里数填 0 表示不限");
+  }
+  return (row, fraction) => ({
+    ...row, hrRest, hrMax, weightKg, lapCount,
+    points: vary ? varyRoutePoints(points, variation, minKm, maxKm, fraction) : points
+  });
 }
 
-function rebuildExportTimes() {
+// 限制浏览器一次渲染及打包的批量大小，避免误输入导致页面卡死。
+const MAX_EXPORT_COUNT = 500;
+let exportSchedule;
+
+function rebuildExportTimes(options) {
+  exportSchedule = syncExportRows(options);
+  refreshScheduleReading();
+  return exportSchedule;
+}
+
+function syncExportRows({ reroll = false } = {}) {
   const container = document.getElementById("exportTimes");
-  const exportInput = document.getElementById("exportCount");
-  if (!container || !exportInput) return;
+  const count = document.getElementById("exportCount").valueAsNumber;
+  if (!Number.isInteger(count) || count < 1 || count > MAX_EXPORT_COUNT) {
+    return { count: null, error: `导出份数需为 1 至 ${MAX_EXPORT_COUNT} 之间的整数` };
+  }
+  const dateMode = document.getElementById("dateMode").value;
+  const baseDay = dateMode.startsWith("selected-")
+    ? document.getElementById("selectedDate").value
+    : dateToLocalInputValue(new Date()).slice(0, 10);
+  const baseDate = new Date(`${baseDay}T12:00`);
+  if (!baseDay || !Number.isFinite(baseDate.getTime())) {
+    return { count, error: "请选择有效的日期" };
+  }
 
-  const count = Math.max(1, parseInt(exportInput.value, 10) || 1);
-  const dateMode = document.getElementById("dateMode")?.value || "same-day";
+  const consecutive = dateMode === "consecutive" || dateMode === "selected-consecutive";
+  const dateKey = `${baseDay}:${dateMode}`;
+  const dateChanged = container.dataset.dateKey !== dateKey;
+  const existingCount = container.childElementCount;
+  if (!reroll && !dateChanged && existingCount === count) return { count };
 
-  let baseDate = new Date();
-  if (dateMode === "selected-date" || dateMode === "selected-consecutive") {
-    const selectedDateVal = document.getElementById("selectedDate")?.value;
-    if (selectedDateVal) {
-      const parts = selectedDateVal.split("-");
-      baseDate = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+  const lastDate = new Date(baseDate);
+  if (consecutive) lastDate.setDate(lastDate.getDate() + count - 1);
+  if (!Number.isFinite(lastDate.getTime()) || lastDate.getFullYear() > 9999) {
+    return { count, error: "记录日期超出可用范围" };
+  }
+
+  const firstNewRow = reroll ? 0 : Math.min(existingCount, count);
+  let earliest, latest, fast, slow;
+  if (firstNewRow < count) {
+    earliest = document.getElementById("startTimeMin").valueAsNumber / 60000;
+    latest = document.getElementById("startTimeMax").valueAsNumber / 60000;
+    if (!Number.isInteger(earliest) || !Number.isInteger(latest)) {
+      return { count, error: "请输入有效的随机时间区间" };
+    }
+    fast = readPaceSeconds(document.getElementById("paceFastMin"), document.getElementById("paceFastSec"));
+    slow = readPaceSeconds(document.getElementById("paceSlowMin"), document.getElementById("paceSlowSec"));
+    if (fast === null || slow === null) {
+      return { count, error: "配速区间两端均需在 1 分 30 秒至 30 分 00 秒之间" };
     }
   }
 
-  container.innerHTML = "";
+  const dayAtIndex = (index) => {
+    if (!consecutive || index === 0) return baseDay;
+    const date = new Date(baseDate);
+    date.setDate(date.getDate() + index);
+    return dateToLocalInputValue(date).slice(0, 10);
+  };
 
-  const rows = [];
-  for (let i = 0; i < count; i++) {
-    const dayOffset =
-      dateMode === "consecutive" || dateMode === "selected-consecutive" ? i : 0;
-    rows.push({
-      time: getRandomTimeInInterval(baseDate, dayOffset),
-      paceSec: randomPaceSeconds()
-    });
-  }
-
-  // 当天多份时按时间先后排序，并保证相邻两次跑步不重叠：
-  // 间隔 = 上一次的预估时长（公里数 × 配速 × 圈数）+ 10 分钟休息
-  if (dateMode === "same-day" || dateMode === "selected-date") {
-    const lapInput = document.getElementById("lapCount");
-    const laps = Math.max(1, parseInt(lapInput?.value, 10) || 1);
-    const kmPerLap = computeDistanceMeters(getEffectivePoints()) / 1000;
-    const restGapMs = 10 * 60 * 1000;
-    const order = rows.map((_, i) => i).sort((a, b) => rows[a].time - rows[b].time);
-    let prevEndMs = null;
-    for (const idx of order) {
-      const row = rows[idx];
-      let t = row.time.getTime();
-      const durationMs = kmPerLap * laps * row.paceSec * 1000;
-      if (prevEndMs !== null && t < prevEndMs + restGapMs) {
-        t = prevEndMs + restGapMs;
-      }
-      row.time = new Date(t);
-      prevEndMs = t + durationMs;
+  if (reroll) container.replaceChildren();
+  while (container.childElementCount > count) container.lastElementChild.remove();
+  if (dateChanged && !reroll) {
+    for (let i = 0; i < firstNewRow; i++) {
+      const input = container.children[i].querySelector(".export-time-input");
+      if (input.value) input.value = `${dayAtIndex(i)}T${input.value.split("T")[1]}`;
     }
-    // 展示顺序与时间顺序一致
-    rows.sort((a, b) => a.time - b.time);
   }
 
-  for (let i = 0; i < rows.length; i++) {
+  const fragment = document.createDocumentFragment();
+  for (let i = firstNewRow; i < count; i++) {
     const row = document.createElement("div");
     row.className = "export-time-row";
 
@@ -666,25 +1111,23 @@ function rebuildExportTimes() {
     timeInput.type = "datetime-local";
     timeInput.className = "export-time-input";
     timeInput.dataset.index = String(i);
-    timeInput.value = dateToLocalInputValue(rows[i].time);
+    timeInput.value = `${dayAtIndex(i)}T${getRandomTimeInInterval(earliest, latest)}`;
+    timeInput.setAttribute("aria-label", `第 ${i + 1} 份开始时间`);
 
-    let paceMinVal = Math.floor(rows[i].paceSec / 60);
-    let paceSecVal = Math.round(rows[i].paceSec % 60);
-    if (paceSecVal >= 60) {
-      paceMinVal += 1;
-      paceSecVal = 0;
-    }
+    const pace = Math.min(fast, slow) + Math.floor(Math.random() * (Math.abs(slow - fast) + 1));
 
     const paceMinInput = document.createElement("input");
     paceMinInput.type = "number";
     paceMinInput.className = "export-pace-min";
     paceMinInput.min = "0";
+    paceMinInput.max = "30";
     paceMinInput.step = "1";
-    paceMinInput.value = String(paceMinVal);
+    paceMinInput.value = String(Math.floor(pace / 60));
+    paceMinInput.setAttribute("aria-label", `第 ${i + 1} 份配速分钟`);
 
-    const dot = document.createElement("span");
-    dot.textContent = ".";
-    dot.style.cssText = "font-weight:700;color:#111;font-size:14px;margin:0 -2px;";
+    const paceSeparator = document.createElement("span");
+    paceSeparator.textContent = ":";
+    paceSeparator.setAttribute("aria-hidden", "true");
 
     const paceSecInput = document.createElement("input");
     paceSecInput.type = "number";
@@ -692,172 +1135,140 @@ function rebuildExportTimes() {
     paceSecInput.min = "0";
     paceSecInput.max = "59";
     paceSecInput.step = "1";
-    paceSecInput.value = String(paceSecVal).padStart(2, "0");
+    paceSecInput.value = String(pace % 60).padStart(2, "0");
+    paceSecInput.setAttribute("aria-label", `第 ${i + 1} 份配速秒数`);
 
     row.appendChild(label);
     row.appendChild(timeInput);
     row.appendChild(paceMinInput);
-    row.appendChild(dot);
+    row.appendChild(paceSeparator);
     row.appendChild(paceSecInput);
-    container.appendChild(row);
+    fragment.appendChild(row);
   }
+  container.appendChild(fragment);
+  container.dataset.dateKey = dateKey;
+  invalidatePreview();
+  return { count };
 }
 
-async function generateFit() {
-  if (routePoints.length < 2) {
-    updateMessage("请至少在地图上选择两个点形成轨迹", true);
+function readExportRow(row) {
+  const time = row.querySelector(".export-time-input");
+  const start = new Date(time.value);
+  if (!time.value || !Number.isFinite(start.getTime()) ||
+      dateToLocalInputValue(start) !== time.value.slice(0, 16)) {
+    return { error: "开始时间无效" };
+  }
+  const pace = readPaceSeconds(row.querySelector(".export-pace-min"), row.querySelector(".export-pace-sec"));
+  if (pace === null) return { error: "配速需在 1 分 30 秒至 30 分 00 秒之间，秒数需为 0 至 59 的整数" };
+  return { startTime: start.toISOString(), paceSecondsPerKm: pace };
+}
+
+function refreshScheduleReading() {
+  const reading = document.getElementById("scheduleReading");
+  if (!reading) return;
+  if (!exportSchedule?.count || exportSchedule.error) {
+    reading.textContent = "请完善导出设置";
     return;
   }
 
-  const hrRest = parseInt(document.getElementById("hrRest").value, 10) || 60;
-  const hrMax = parseInt(document.getElementById("hrMax").value, 10) || 180;
-  if (hrRest >= hrMax) {
-    updateMessage("静息心率需小于最大心率", true);
+  const [firstRow, ...otherRows] = document.getElementById("exportTimes").children;
+  const { count } = exportSchedule;
+  const firstRecord = firstRow && readExportRow(firstRow);
+  if (!firstRecord || firstRecord.error || otherRows.length !== count - 1 ||
+      otherRows.some((row) => readExportRow(row).error)) {
+    reading.textContent = "请完善开始时间和配速";
     return;
   }
 
-  const lapInput = document.getElementById("lapCount");
-  const exportInput = document.getElementById("exportCount");
-  const lapCount = Math.max(1, parseInt(lapInput?.value, 10) || 1);
-  const exportCount = Math.max(1, parseInt(exportInput?.value, 10) || 1);
-
-  const shuffleChecked = document.getElementById("shuffleOrder")?.checked;
-  let fileNumbers = Array.from({ length: exportCount }, (_, i) => i + 1);
-  if (shuffleChecked) {
-    fileNumbers = shuffleArray(fileNumbers);
-  }
-
-  const exportTimesContainer = document.getElementById("exportTimes");
-  const timeInputs = exportTimesContainer
-    ? Array.from(exportTimesContainer.querySelectorAll(".export-time-input"))
-    : [];
-  const paceMinInputs = exportTimesContainer
-    ? Array.from(exportTimesContainer.querySelectorAll(".export-pace-min"))
-    : [];
-  const paceSecInputs = exportTimesContainer
-    ? Array.from(exportTimesContainer.querySelectorAll(".export-pace-sec"))
-    : [];
-
-  if (timeInputs.length < exportCount || paceMinInputs.length < exportCount || paceSecInputs.length < exportCount) {
-    updateMessage("导出份数与时间/配速行数不一致", true);
-    return;
-  }
-
-  try {
-    const errors = [];
-    let okCount = 0;
-    const generatedFiles = [];
-    for (let i = 0; i < exportCount; i++) {
-      updateMessage(`正在生成第 ${i + 1}/${exportCount} 个 FIT 文件，请稍候...`);
-
-      const input = timeInputs[i];
-      if (!input || !input.value) {
-        errors.push(`第 ${i + 1} 份缺少开始时间`);
-        continue;
-      }
-      const fileStart = new Date(input.value);
-      if (Number.isNaN(fileStart.getTime())) {
-        errors.push(`第 ${i + 1} 份开始时间无效`);
-        continue;
-      }
-
-      const paceMinInput = paceMinInputs[i];
-      const paceSecInput = paceSecInputs[i];
-      let filePaceSecondsPerKm = 360;
-      if (paceMinInput && paceSecInput) {
-        const pm = parseFloat(paceMinInput.value);
-        const ps = parseFloat(paceSecInput.value);
-        const sec = (Number.isFinite(pm) ? pm : 0) * 60 +
-          (Number.isFinite(ps) ? ps : 0);
-        if (!sec || sec <= 0) {
-          errors.push(`第 ${i + 1} 份配速无效`);
-          continue;
-        }
-        filePaceSecondsPerKm = sec;
-      }
-
-      const weightKg =
-  Number(document.getElementById("weightInput").value) || 65;
-
-      const pointsToSend = getPointsForExport();
-
-      const res = await fetch("/api/generate-fit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          startTime: fileStart.toISOString(),
-          points: pointsToSend,
-          paceSecondsPerKm: filePaceSecondsPerKm,
-          hrRest,
-          hrMax,
-          lapCount,
-          variantIndex: fileNumbers[i],
-          weightKg
-        })
-      });
-
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        errors.push(`第 ${i + 1} 份：${err.error || "生成失败"}`);
-        continue;
-      }
-
-      const blob = await res.blob();
-      const name = exportCount > 1 ? `runfit(${fileNumbers[i]}).fit` : "runfit.fit";
-      if (exportCount > 1) {
-        generatedFiles.push({ name, blob });
-      } else {
-        downloadBlob(blob, name);
-      }
-      okCount++;
-    }
-
-    // 多文件时打包成单个 ZIP 下载，避免浏览器拦截连续多次下载
-    if (generatedFiles.length > 0) {
-      if (typeof JSZip !== "undefined") {
-        updateMessage("正在打包 ZIP，请稍候...");
-        const zip = new JSZip();
-        for (const f of generatedFiles) {
-          zip.file(f.name, f.blob);
-        }
-        const zipBlob = await zip.generateAsync({ type: "blob", compression: "DEFLATE" });
-        downloadBlob(zipBlob, `runfit_${exportCount}份.zip`);
-      } else {
-        // JSZip 不可用时退回逐个下载（需间隔，绕过浏览器并发下载限制）
-        for (const f of generatedFiles) {
-          downloadBlob(f.blob, f.name);
-          await new Promise(r => setTimeout(r, 500));
-        }
-      }
-    }
-
-    if (errors.length) {
-      updateMessage(`已生成 ${okCount}/${exportCount} 个；失败：${errors.join("；")}`, okCount === 0);
-    } else if (exportCount > 1) {
-      updateMessage(`已生成 ${exportCount} 个 FIT 文件并打包为 ZIP 下载`);
-    } else {
-      updateMessage("已生成 FIT 文件并开始下载");
-    }
-  } catch (e) {
-    console.error(e);
-    updateMessage("请求失败，请稍后重试", true);
-  }
+  const time = firstRow.querySelector(".export-time-input").value.slice(5, 16).replace("-", "/").replace("T", " ");
+  const { paceSecondsPerKm } = firstRecord;
+  const minutes = Math.floor(paceSecondsPerKm / 60);
+  const seconds = String(paceSecondsPerKm % 60).padStart(2, "0");
+  const prefix = count > 1 ? `${count} 份 · 首份 ` : "1 份 · ";
+  reading.textContent = `${prefix}${time} · ${minutes}′${seconds}″/km`;
 }
 
 const genBtn = document.getElementById("generateFit");
+const generateLabel = genBtn.textContent;
+let exportConfirmationTimer;
+
+function clearExportConfirmation() {
+  clearTimeout(exportConfirmationTimer);
+  delete genBtn.dataset.exported;
+  genBtn.textContent = generateLabel;
+}
+
+const exportQueue = createExportQueue({
+  downloadBlob,
+  inspect: (blob, name) => fitInspector.inspect(blob, name, "export"),
+  notify: updateMessage,
+  onBusy(busy) {
+    if (busy) {
+      clearExportConfirmation();
+      genBtn.dataset.busy = "true";
+      genBtn.textContent = "生成中…";
+    } else {
+      delete genBtn.dataset.busy;
+      if (!genBtn.hasAttribute("data-exported")) genBtn.textContent = generateLabel;
+    }
+    refreshRouteActions();
+  },
+  onSuccess() {
+    if (!editor.points.length) return;
+    genBtn.dataset.exported = "";
+    genBtn.textContent = "已生成";
+    exportConfirmationTimer = setTimeout(clearExportConfirmation, 1600);
+  },
+});
+
+async function generateFit() {
+  if (genBtn.dataset.busy === "true" || previewRequest) return;
+  try {
+    const {count, error} = rebuildExportTimes();
+    if (error) throw new Error(error);
+    const inputs = activityInputs();
+    const rows = Array.from(document.getElementById("exportTimes").children, readExportRow);
+    const numbers = Array.from({length: count}, (_, index) => index + 1);
+    const fileNumbers = document.getElementById("shuffleOrder").checked ? shuffleArray(numbers) : numbers;
+    const snapshot = previewPayload;
+    const jobs = rows.map((row, index) => {
+      const variantIndex = fileNumbers[index];
+      const first = index === 0 && snapshot?.startTime === row.startTime && snapshot?.paceSecondsPerKm === row.paceSecondsPerKm;
+      const fraction = Math.random();
+      const sampleSeed = Math.floor(Math.random() * 2 ** 32);
+      return {
+        name: count > 1 ? `runfit(${variantIndex}).fit` : "runfit.fit",
+        error: row.error,
+        body: () => first ? {...snapshot, variantIndex} : {...inputs(row, fraction), sampleSeed, variantIndex},
+      };
+    });
+    await exportQueue.run(jobs);
+  } catch (error) {
+    updateMessage(error.message || "导出失败，请重试", true);
+  }
+}
+
 genBtn.addEventListener("click", generateFit);
 
 const lapInputInit = document.getElementById("lapCount");
 if (lapInputInit) {
-  lapInputInit.addEventListener("input", updateDistanceInfo);
+  lapInputInit.addEventListener("input", updateRoute);
 }
-// 输入防抖：避免每敲一个键就重建整张时间/配速列表
 const exportInputInit = document.getElementById("exportCount");
-let exportCountDebounce = null;
 if (exportInputInit) {
+  exportInputInit.max = String(MAX_EXPORT_COUNT);
   exportInputInit.addEventListener("input", () => {
-    clearTimeout(exportCountDebounce);
-    exportCountDebounce = setTimeout(rebuildExportTimes, 400);
+    const { count } = rebuildExportTimes();
+    if (count === null) {
+      exportInputInit.setAttribute("aria-invalid", "true");
+      invalidatePreview();
+    } else {
+      exportInputInit.removeAttribute("aria-invalid");
+    }
+  });
+  exportInputInit.addEventListener("change", () => {
+    const { error } = rebuildExportTimes();
+    if (error) updateMessage(error, true);
   });
 }
 const dateModeInit = document.getElementById("dateMode");
@@ -866,92 +1277,131 @@ if (dateModeInit) {
     const mode = dateModeInit.value;
     const show = mode === "selected-date" || mode === "selected-consecutive" ? "" : "none";
     document.getElementById("selectedDateGroup").style.display = show;
-    rebuildExportTimes();
+    refreshExportDate();
   });
 }
 
-const rerollBtnInit = document.getElementById("rerollBtn");
-if (rerollBtnInit) {
-  rerollBtnInit.addEventListener("click", rebuildExportTimes);
+function refreshExportDate() {
+  const { error } = rebuildExportTimes();
+  if (error) {
+    invalidatePreview();
+    updateMessage(error, true);
+  }
 }
 
-// ===== 轨迹导出/导入（JSON）=====
+document.getElementById("selectedDate").addEventListener("input", refreshExportDate);
+document.getElementById("selectedDate").addEventListener("change", refreshExportDate);
+document.getElementById("exportTimes").addEventListener("input", refreshScheduleReading);
+document.getElementById("exportTimes").addEventListener("change", refreshScheduleReading);
+
+const rerollBtnInit = document.getElementById("rerollBtn");
+if (rerollBtnInit) {
+  rerollBtnInit.addEventListener("click", () => {
+    const { error } = rebuildExportTimes({ reroll: true });
+    if (error) {
+      updateMessage(error, true);
+    } else {
+      updateMessage("已重新随机生成各份开始时间和配速");
+    }
+  });
+}
+
+// ===== 路线文件 =====
+function routeExportName(extension) {
+  const now = new Date();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `route-${now.getFullYear()}${month}${day}.${extension}`;
+}
+
 function exportRoute() {
+  const routePoints = editor.points;
   if (routePoints.length < 2) {
     updateMessage("请先绘制至少两个轨迹点再导出", true);
+    return;
+  }
+  const lapCount = readRouteLapCount();
+  if (Number.isNaN(lapCount)) {
+    updateMessage("圈数须在 1 至 500 之间", true);
     return;
   }
   const data = {
     version: 1,
     exportedAt: new Date().toISOString(),
-    lapCount: parseInt(document.getElementById("lapCount")?.value, 10) || 1,
+    lapCount,
     smoothness: getSmoothness(),
     points: routePoints.map(p => ({ lat: p.lat, lng: p.lng }))
   };
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
-  const d = String(now.getDate()).padStart(2, "0");
-  downloadBlob(blob, `route-${y}-${m}-${d}.json`);
+  downloadBlob(blob, routeExportName("json"));
+  showActionConfirmation(exportRouteBtn, "已导出");
   updateMessage(`已导出 ${routePoints.length} 个轨迹点`);
 }
 
-function importRoute(file) {
+function exportGpx() {
+  const segments = editor.segments.filter(segment => segment.length);
+  if (!segments.length) return;
+  try {
+    const xml = serializeGpx(segments);
+    downloadBlob(new Blob([xml], { type: "application/gpx+xml" }), routeExportName("gpx"));
+    showActionConfirmation(document.getElementById("exportGpxBtn"), "已导出");
+    updateMessage(`已导出 GPX · ${segments.length} 段`);
+  } catch (error) {
+    updateMessage(`GPX 导出失败：${error.message}`, true);
+  }
+}
+
+async function importRoute(file) {
   if (!file) return;
-  const reader = new FileReader();
-  reader.onload = (e) => {
-    try {
-      const data = JSON.parse(e.target.result);
-      if (!data || !Array.isArray(data.points) || data.points.length < 2) {
-        updateMessage("导入失败：文件格式无效（缺少 points 数组或点数不足）", true);
-        return;
-      }
-      const validPoints = [];
-      for (const p of data.points) {
-        const lat = Number(p.lat);
-        const lng = Number(p.lng);
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-          updateMessage("导入失败：存在无效的经纬度坐标", true);
-          return;
-        }
-        if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-          updateMessage("导入失败：经纬度超出有效范围", true);
-          return;
-        }
-        validPoints.push({ lat, lng });
-      }
-      routePoints = validPoints;
-      redrawPolyline();
-      updateDistanceInfo();
-      if (routePoints.length > 0) {
-        const bounds = L.latLngBounds(routePoints.map(p => [p.lat, p.lng]));
-        map.fitBounds(bounds, { padding: [50, 50] });
-      }
-      if (Number.isFinite(Number(data.lapCount))) {
-        const lapInput = document.getElementById("lapCount");
-        if (lapInput) lapInput.value = Math.max(1, Math.floor(Number(data.lapCount)));
-      }
-      if (Number.isFinite(Number(data.smoothness))) {
-        setSmoothness(Number(data.smoothness));
-        redrawPolyline();
-        updateDistanceInfo();
-      }
-      updateMessage(`已导入 ${routePoints.length} 个轨迹点`);
-    } catch (err) {
-      updateMessage("导入失败：JSON 解析错误 - " + err.message, true);
+  const version = ++routeImportVersion;
+  clearActionConfirmation(importRouteBtn);
+  if (file.size > 8 * 1024 * 1024) {
+    updateMessage("导入失败：路线文件超过 8 MB", true);
+    return;
+  }
+  let text;
+  try {
+    text = await file.text();
+  } catch {
+    if (version === routeImportVersion) updateMessage("导入失败：文件读取错误", true);
+    return;
+  }
+  if (version !== routeImportVersion) return;
+
+  try {
+    if (/\.gpx$/i.test(file.name) || text.trimStart().startsWith("<")) {
+      const segments = parseGpx(text);
+      loadSnapshot({version: 1, segments, lapCount: 1, smoothness: 0});
+      showActionConfirmation(importRouteBtn, "已导入");
+      updateMessage(`已导入 GPX · ${segments.length} 段，${routePointCount(segments)} 点`);
+      return;
     }
-  };
-  reader.onerror = () => {
-    updateMessage("导入失败：文件读取错误", true);
-  };
-  reader.readAsText(file);
+
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error("文件不是有效的 JSON");
+    }
+    const points = Array.isArray(data) ? data : data?.points;
+    if (!Array.isArray(points) || points.length < 2) throw new Error("文件需包含至少两个轨迹点");
+    const validPoints = parseRoutePoints(points);
+    if (computeDistanceMeters(validPoints) === 0) throw new Error("轨迹距离须大于零");
+    const lapCount = Object.hasOwn(data, "lapCount") ? readRouteLapCount(data.lapCount) : 1;
+    if (Number.isNaN(lapCount)) throw new Error("圈数须在 1 至 500 之间");
+    loadSnapshot({version: 1, segments: [validPoints], lapCount, smoothness: readNumericValue(data.smoothness)});
+    showActionConfirmation(importRouteBtn, "已导入");
+    updateMessage(`已导入 ${validPoints.length} 个轨迹点`);
+  } catch (error) {
+    updateMessage(`导入失败：${error.message}`, true);
+  }
 }
 
 const exportRouteBtn = document.getElementById("exportRouteBtn");
 if (exportRouteBtn) {
   exportRouteBtn.addEventListener("click", exportRoute);
 }
+document.getElementById("exportGpxBtn").addEventListener("click", exportGpx);
 
 const importRouteBtn = document.getElementById("importRouteBtn");
 if (importRouteBtn) {
@@ -977,8 +1427,7 @@ const smoothnessNumInput = document.getElementById("smoothnessNum");
 if (smoothnessSlider) {
   smoothnessSlider.addEventListener("input", () => {
     if (smoothnessNumInput) smoothnessNumInput.value = smoothnessSlider.value;
-    redrawPolyline();
-    updateDistanceInfo();
+    updateRoute();
   });
 }
 if (smoothnessNumInput) {
@@ -987,8 +1436,7 @@ if (smoothnessNumInput) {
     if (!Number.isFinite(v)) v = 0;
     v = Math.max(0, Math.min(20, v));
     if (smoothnessSlider) smoothnessSlider.value = v;
-    redrawPolyline();
-    updateDistanceInfo();
+    updateRoute();
   });
 }
 
@@ -1001,7 +1449,6 @@ if (randomDistInit) {
     document.getElementById("maxKmGroup").style.display = show;
   });
 }
-updateDistanceInfo();
 // 初始化日期选择器默认值为今天
 {
   const selectedDateInput = document.getElementById("selectedDate");
@@ -1015,278 +1462,144 @@ updateDistanceInfo();
 }
 rebuildExportTimes();
 
-function renderPreviewCharts(preview) {
-  if (!preview || !Array.isArray(preview.samples) || preview.samples.length === 0) {
-    updateMessage("预览数据为空", true);
+function clearPreviewContent() {
+  playback.clear();
+  previewPayload = null;
+  resetPreviewButtonState();
+  document.getElementById("previewEnergy").hidden = true;
+  document.getElementById("previewEnergyNote").textContent = "";
+  const previewSection = document.getElementById("previewSection");
+  if (previewSection) {
+    previewSection.open = false;
+    previewSection.hidden = true;
+  }
+}
+
+function invalidatePreview() {
+  const hasPreview = Boolean(previewRequest || previewPayload);
+  exportQueue.reset();
+  if (genBtn.hasAttribute("data-exported")) clearExportConfirmation();
+  previewRequest?.abort();
+  previewRequest = null;
+  if (hasPreview) {
+    clearPreviewContent();
+    updateMessage("设置已更新，请重新预览");
+  }
+  refreshRouteActions();
+}
+
+function renderEnergyEstimate(estimate) {
+  document.getElementById("previewEnergy").hidden = !estimate;
+  const note = document.getElementById("previewEnergyNote");
+  if (!estimate) {
+    note.textContent = "当前配速超出成人活动手册的跑步估算范围。";
     return;
   }
 
-  const labels = preview.samples.map((s) => (s.timeSec / 60).toFixed(1));
-  const paceData = preview.samples.map((s) => {
-    const speed = s.speed > 0 ? s.speed : 0.01;
-    const secPerKm = 1000 / speed;
-    return secPerKm / 60;
-  });
-  const hrData = preview.samples.map((s) => s.heartRate);
-  const cadenceData = preview.samples.map((s) => s.cadence || 0);
-
-  const paceCtx = document.getElementById("paceChart").getContext("2d");
-  const hrCtx = document.getElementById("hrChart").getContext("2d");
-  const cadenceCtx = document.getElementById("cadenceChart").getContext("2d");
-
-  if (paceChart) paceChart.destroy();
-  if (hrChart) hrChart.destroy();
-  if (cadenceChart) cadenceChart.destroy();
-
-  paceChart = new Chart(paceCtx, {
-    type: "line",
-    data: {
-      labels,
-      datasets: [
-        {
-          label: "配速 (min/km)",
-          data: paceData,
-          borderColor: "#111111",
-          tension: 0.2,
-          pointRadius: 0
-        }
-      ]
-    },
-    options: {
-      responsive: true,
-      plugins: {
-        legend: { display: false }
-      },
-      scales: {
-        x: {
-          title: { display: true, text: "时间 (分钟)" }
-        },
-        y: {
-          title: { display: true, text: "min/km" },
-          reverse: true
-        }
-      }
-    }
-  });
-
-  hrChart = new Chart(hrCtx, {
-    type: "line",
-    data: {
-      labels,
-      datasets: [
-        {
-          label: "心率 (bpm)",
-          data: hrData,
-          borderColor: "#d30005",
-          tension: 0.2,
-          pointRadius: 0
-        }
-      ]
-    },
-    options: {
-      responsive: true,
-      plugins: {
-        legend: { display: false }
-      },
-      scales: {
-        x: {
-          title: { display: true, text: "时间 (分钟)" }
-        },
-        y: {
-          title: { display: true, text: "bpm" }
-        }
-      }
-    }
-  });
-
-  cadenceChart = new Chart(cadenceCtx, {
-    type: "line",
-    data: {
-      labels,
-      datasets: [
-        {
-          label: "步频 (spm)",
-          data: cadenceData,
-          borderColor: "#707072",
-          tension: 0.2,
-          pointRadius: 0
-        }
-      ]
-    },
-    options: {
-      responsive: true,
-      plugins: {
-        legend: { display: false }
-      },
-      scales: {
-        x: {
-          title: { display: true, text: "时间 (分钟)" }
-        },
-        y: {
-          title: { display: true, text: "spm" }
-        }
-      }
-    }
-  });
+  document.getElementById("previewActiveCalories").textContent = `约 ${estimate.activeCalories} kcal`;
+  document.getElementById("previewTotalCalories").textContent = `约 ${estimate.totalCalories} kcal`;
+  note.textContent = `参考成人平路配速（${estimate.met} MET）。总消耗含同一时段的静息消耗。`;
 }
 
 async function previewActivity() {
-  if (routePoints.length < 2) {
-    updateMessage("请至少在地图上选择两个点形成轨迹", true);
+  if (previewRequest) return;
+  if (editor.points.length < 2 || routeDistanceMeters <= 0) {
+    updateMessage("请在地图上绘制距离大于零的路线", true);
     return;
   }
 
-  const exportTimesContainer = document.getElementById("exportTimes");
-  const timeInputs = exportTimesContainer
-    ? Array.from(exportTimesContainer.querySelectorAll(".export-time-input"))
-    : [];
-  const paceMinInputs = exportTimesContainer
-    ? Array.from(exportTimesContainer.querySelectorAll(".export-pace-min"))
-    : [];
-  const paceSecInputs = exportTimesContainer
-    ? Array.from(exportTimesContainer.querySelectorAll(".export-pace-sec"))
-    : [];
-
-  if (!timeInputs.length || !paceMinInputs.length || !paceSecInputs.length) {
-    updateMessage("请先在导出列表中设置至少一份的时间和配速", true);
+  const { error: listError } = rebuildExportTimes();
+  if (listError) {
+    updateMessage(listError, true);
+    return;
+  }
+  const firstRow = document.querySelector("#exportTimes .export-time-row");
+  const { startTime, paceSecondsPerKm, error } = readExportRow(firstRow);
+  if (error) {
+    updateMessage(error, true);
     return;
   }
 
-  const firstTimeInput = timeInputs[0];
-  if (!firstTimeInput.value) {
-    const now = new Date();
-    firstTimeInput.value = dateToLocalInputValue(now);
-  }
-  const start = new Date(firstTimeInput.value);
-  if (Number.isNaN(start.getTime())) {
-    updateMessage("预览使用的开始时间无效", true);
+  let payload;
+  try {
+    payload = activityInputs()({ startTime, paceSecondsPerKm }, Math.random());
+  } catch (error) {
+    updateMessage(error.message, true);
     return;
   }
 
-  const firstPaceMinInput = paceMinInputs[0];
-  const firstPaceSecInput = paceSecInputs[0];
-  const pm = parseFloat(firstPaceMinInput.value);
-  const ps = parseFloat(firstPaceSecInput.value);
-  const paceSecondsPerKm = (Number.isFinite(pm) ? pm : 0) * 60 +
-    (Number.isFinite(ps) ? ps : 0);
-  if (!paceSecondsPerKm || paceSecondsPerKm <= 0) {
-    updateMessage("预览使用的配速无效", true);
-    return;
-  }
-
-  const hrRest = parseInt(document.getElementById("hrRest").value, 10) || 60;
-  const hrMax = parseInt(document.getElementById("hrMax").value, 10) || 180;
-  if (hrRest >= hrMax) {
-    updateMessage("静息心率需小于最大心率", true);
-    return;
-  }
-
-  const lapInput = document.getElementById("lapCount");
-  const lapCount = Math.max(1, parseInt(lapInput?.value, 10) || 1);
-
+  clearPreviewContent();
+  const request = new AbortController();
+  previewRequest = request;
+  previewBtn.dataset.state = "loading";
+  previewBtn.textContent = "生成中…";
+  refreshRouteActions();
   updateMessage("正在生成预览，请稍候...");
-
-  const weightKg =
-  Number(document.getElementById("weightInput").value) || 65;
 
   try {
     const res = await fetch("/api/preview", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        startTime: start.toISOString(),
-        points: getPointsForExport(),
-        paceSecondsPerKm,
-        hrRest,
-        hrMax,
-        lapCount,
-        weightKg
-      })
+      signal: request.signal,
+      body: JSON.stringify(payload)
     });
 
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
+      if (previewRequest !== request) return;
+      resetPreviewButtonState();
       updateMessage(err.error || "预览失败", true);
       return;
     }
 
     const data = await res.json();
-    renderPreviewCharts(data);
-
+    if (previewRequest !== request) return;
+    if (!Array.isArray(data?.samples) || data.samples.length === 0) {
+      resetPreviewButtonState();
+      updateMessage("预览数据为空", true);
+      return;
+    }
+    const section = document.getElementById("previewSection");
+    section.hidden = false;
+    section.open = true;
+    renderEnergyEstimate(data.energyEstimate);
+    const showTrace = document.getElementById("randomDistance").checked;
+    if (showTrace && !map.getBounds().contains(L.latLngBounds(data.samples))) frameCoordinates(data.samples);
+    playback.show({...data, showTrace});
+    previewPayload = { ...payload, sampleSeed: data.sampleSeed };
     const km = (data.totalDistanceMeters / 1000).toFixed(2);
     const min = (data.totalDurationSec / 60).toFixed(1);
-    updateMessage(`预览已生成，总距离约 ${km} 公里，总时间约 ${min} 分钟`);
-    previewData = data;
-    previewIndex = 0;
-    if (previewTimer) {
-      clearInterval(previewTimer);
-      previewTimer = null;
-    }
-    if (previewMarker) {
-      map.removeLayer(previewMarker);
-      previewMarker = null;
-    }
-    const samples = previewData.samples || [];
-    if (samples.length > 0) {
-      const first = samples[0];
-      previewMarker = L.circleMarker([first.lat, first.lng], {
-        radius: 6,
-        color: "#111111"
-      }).addTo(map);
-      startPreviewPlayback();
-    }
+    updateMessage(`${showTrace ? "黑色虚线为模拟路线" : "模拟预览"} · ${km} 公里 · ${min} 分钟`);
+    section.scrollIntoView({ block: "nearest" });
+    showPreviewConfirmation();
   } catch (e) {
+    if (previewRequest !== request) return;
+    clearPreviewContent();
     console.error(e);
     updateMessage("预览请求失败，请稍后重试", true);
+  } finally {
+    if (previewRequest === request) {
+      previewRequest = null;
+      refreshRouteActions();
+    }
   }
 }
 
-const previewBtn = document.getElementById("previewBtn");
 if (previewBtn) {
   previewBtn.addEventListener("click", previewActivity);
 }
 
-function updateLiveInfo(sample) {
-  const el = document.getElementById("liveInfo");
-  if (!el || !sample) return;
-  const t = Math.max(0, sample.timeSec || 0);
-  const min = Math.floor(t / 60);
-  const sec = Math.floor(t % 60);
-  const speed = sample.speed > 0 ? sample.speed : 0.01;
-  const secPerKm = 1000 / speed;
-  const paceMin = Math.floor(secPerKm / 60);
-  const paceSec = Math.round(secPerKm % 60);
-  const paceStr = `${paceMin}'${paceSec.toString().padStart(2, "0")}"/km`;
-  const hr = sample.heartRate || 0;
-  el.textContent = `时间 ${min}:${sec.toString().padStart(2, "0")}  配速 ${paceStr}  心率 ${hr} bpm`;
-}
-
-function startPreviewPlayback() {
-  const samples = previewData?.samples || [];
-  if (!samples.length) return;
-
-  const totalSamples = samples.length;
-  const stepMs = 100;
-  previewIndex = 0;
-
-  if (previewTimer) {
-    clearInterval(previewTimer);
+document.addEventListener("input", (event) => {
+  if (event.target.matches(
+    "#hrRest, #hrMax, #weightInput, #randomDistance, #distanceVariation, #minKm, #maxKm, " +
+    "#exportCount, #dateMode, #selectedDate, #startTimeMin, #startTimeMax, " +
+    "#paceFastMin, #paceFastSec, #paceSlowMin, #paceSlowSec, #exportTimes input"
+  )) {
+    invalidatePreview();
   }
-
-  previewTimer = setInterval(() => {
-    if (previewIndex >= totalSamples) {
-      clearInterval(previewTimer);
-      previewTimer = null;
-      return;
-    }
-    const s = samples[previewIndex];
-    if (previewMarker && s.lat != null && s.lng != null) {
-      previewMarker.setLatLng([s.lat, s.lng]);
-    }
-    updateLiveInfo(s);
-    previewIndex += 1;
-  }, stepMs);
-}
+});
+restoreRouteDraft();
+redrawRoute();
 
 // ===== 面板位置与尺寸自由调整（移动 / 调宽 / 调高 / 角拖）=====
 {
@@ -1296,11 +1609,8 @@ function startPreviewPlayback() {
   const handleR = document.getElementById("resizeHandle");
   const handleB = document.getElementById("resizeHandleB");
   const handleC = document.getElementById("resizeHandleC");
-  const SIDEBAR_WIDTH_KEY = "fit_sidebar_width";
   const PANEL_POS_KEY = "fit_panel_pos";
   const PANEL_H_KEY = "fit_panel_height";
-  const SIDEBAR_MIN_W = 280;
-  const SIDEBAR_MAX_W = 600;
   const SIDEBAR_DEFAULT_W = 380;
   const PANEL_MIN_H = 240;
   const PANEL_EDGE = 8;      // 面板与屏幕边缘的最小间距
@@ -1324,9 +1634,8 @@ function startPreviewPlayback() {
 
   // ---- 宽度 ----
   function applySidebarWidth(w, persist = false) {
-    const cw = clamp(w, SIDEBAR_MIN_W, SIDEBAR_MAX_W);
-    setPanelVar("--sidebar-w", cw + "px");
-    if (persist) localStorage.setItem(SIDEBAR_WIDTH_KEY, String(cw));
+    const cw = setSidebarWidth(w);
+    if (persist) preferences.setItem(SIDEBAR_WIDTH_KEY, String(cw));
     scheduleMapInvalidate();
     return cw;
   }
@@ -1337,7 +1646,7 @@ function startPreviewPlayback() {
     const maxH = Math.max(PANEL_MIN_H, window.innerHeight - top - PANEL_EDGE);
     const ch = Math.round(clamp(h, PANEL_MIN_H, maxH));
     setPanelVar("--panel-h", ch + "px");
-    if (persist) localStorage.setItem(PANEL_H_KEY, String(ch));
+    if (persist) preferences.setItem(PANEL_H_KEY, String(ch));
     scheduleMapInvalidate();
     return ch;
   }
@@ -1350,7 +1659,7 @@ function startPreviewPlayback() {
     const t = Math.round(clamp(top, PANEL_EDGE, window.innerHeight - PANEL_MIN_H - PANEL_EDGE));
     setPanelVar("--panel-left", l + "px");
     setPanelVar("--panel-top", t + "px");
-    if (persist) localStorage.setItem(PANEL_POS_KEY, `${l},${t}`);
+    if (persist) preferences.setItem(PANEL_POS_KEY, `${l},${t}`);
     // 移动后高度若超出屏幕底部，立即收回来（默认高度是撑满整屏的）
     const rect = sidebar.getBoundingClientRect();
     if (rect.bottom > window.innerHeight - PANEL_EDGE) {
@@ -1360,8 +1669,7 @@ function startPreviewPlayback() {
   }
 
   // ---- 模式：固定（停靠）/ 移动（自由摆放），默认固定 ----
-  const PANEL_MODE_KEY = "fit_panel_mode";
-  let panelMode = localStorage.getItem(PANEL_MODE_KEY) === "free" ? "free" : "docked";
+  let panelMode = startingPanelMode;
   const DOCKED_INSET = 12;
 
   function applyDockedGeometry() {
@@ -1378,7 +1686,7 @@ function startPreviewPlayback() {
       applyDockedGeometry();
     } else {
       // 自由：恢复上次的位置/高度；没有就从此刻停靠位置起步
-      const savedPos = localStorage.getItem(PANEL_POS_KEY);
+      const savedPos = preferences.getItem(PANEL_POS_KEY);
       if (savedPos) {
         const [pl, pt] = savedPos.split(",").map(Number);
         if (Number.isFinite(pl) && Number.isFinite(pt)) {
@@ -1393,22 +1701,22 @@ function startPreviewPlayback() {
         setPanelVar("--panel-left", Math.round(rect.left) + "px");
         setPanelVar("--panel-top", Math.round(rect.top) + "px");
       }
-      const savedH = parseInt(localStorage.getItem(PANEL_H_KEY), 10);
+      const savedH = parseInt(preferences.getItem(PANEL_H_KEY), 10);
       if (Number.isFinite(savedH)) {
         applyPanelHeight(savedH);
       } else {
         setPanelVar("--panel-h", Math.round(sidebar.getBoundingClientRect().height) + "px");
       }
     }
-    document.querySelectorAll("#panelMode .mode-btn").forEach((b) =>
-      b.classList.toggle("is-active", b.dataset.mode === mode));
-    if (persist) localStorage.setItem(PANEL_MODE_KEY, mode);
+    document.querySelectorAll("#panelMode .mode-btn").forEach((button) => {
+      const selected = button.dataset.mode === mode;
+      button.setAttribute("aria-pressed", String(selected));
+    });
+    if (persist) preferences.setItem(PANEL_MODE_KEY, mode);
     scheduleMapInvalidate();
   }
 
   // ---- 恢复：宽度总是生效；位置/高度仅移动模式生效 ----
-  const savedWidth = parseInt(localStorage.getItem(SIDEBAR_WIDTH_KEY), 10);
-  if (Number.isFinite(savedWidth)) applySidebarWidth(savedWidth);
   setPanelMode(panelMode, false);
 
   // 分段控件：固定 / 移动
@@ -1417,7 +1725,7 @@ function startPreviewPlayback() {
     const btn = e.target.closest(".mode-btn");
     if (!btn || btn.dataset.mode === panelMode) return;
     setPanelMode(btn.dataset.mode);
-    updateMessage(mode === "docked" ? "面板已固定（左上停靠）" : "面板已切换为自由移动");
+    updateMessage(panelMode === "docked" ? "面板已固定（左上停靠）" : "面板已切换为自由移动");
   });
 
   // ---- 移动面板：标题区 / 右上角六点抓手（统一在 dragZone 上捕获）----
@@ -1448,7 +1756,7 @@ function startPreviewPlayback() {
       moving = false;
       document.body.classList.remove("panel-moving");
       const rect = sidebar.getBoundingClientRect();
-      localStorage.setItem(PANEL_POS_KEY, `${Math.round(rect.left)},${Math.round(rect.top)}`);
+      preferences.setItem(PANEL_POS_KEY, `${Math.round(rect.left)},${Math.round(rect.top)}`);
     };
     dragZone.addEventListener("pointerup", endMove);
     dragZone.addEventListener("pointercancel", endMove);
@@ -1458,7 +1766,7 @@ function startPreviewPlayback() {
     dragZone.addEventListener("dblclick", (e) => {
       if (!e.target.closest("#gripMove")) return;
       e.stopPropagation();
-      localStorage.removeItem(PANEL_POS_KEY);
+      preferences.removeItem(PANEL_POS_KEY);
       document.documentElement.style.removeProperty("--panel-left");
       document.documentElement.style.removeProperty("--panel-top");
       scheduleMapInvalidate();
@@ -1503,7 +1811,7 @@ function startPreviewPlayback() {
       resizing = false;
       handleR.classList.remove("dragging");
       document.body.classList.remove("resizing");
-      localStorage.setItem(
+      preferences.setItem(
         SIDEBAR_WIDTH_KEY,
         String(clamp(sidebar.getBoundingClientRect().width, SIDEBAR_MIN_W, SIDEBAR_MAX_W))
       );
@@ -1551,7 +1859,7 @@ function startPreviewPlayback() {
       resizing = false;
       handleB.classList.remove("dragging");
       document.body.classList.remove("resizing");
-      localStorage.setItem(
+      preferences.setItem(
         PANEL_H_KEY,
         String(Math.round(sidebar.getBoundingClientRect().height))
       );
@@ -1562,7 +1870,7 @@ function startPreviewPlayback() {
 
     // 双击复位高度（移除变量回到 CSS 默认：撑满可视高度）
     handleB.addEventListener("dblclick", () => {
-      localStorage.removeItem(PANEL_H_KEY);
+      preferences.removeItem(PANEL_H_KEY);
       document.documentElement.style.removeProperty("--panel-h");
       scheduleMapInvalidate();
     });
@@ -1607,15 +1915,15 @@ function startPreviewPlayback() {
       handleC.classList.remove("dragging");
       document.body.classList.remove("resizing");
       const rect = sidebar.getBoundingClientRect();
-      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(Math.round(rect.width)));
-      localStorage.setItem(PANEL_H_KEY, String(Math.round(rect.height)));
+      preferences.setItem(SIDEBAR_WIDTH_KEY, String(Math.round(rect.width)));
+      preferences.setItem(PANEL_H_KEY, String(Math.round(rect.height)));
       scheduleMapInvalidate();
     };
     handleC.addEventListener("pointerup", endC);
     handleC.addEventListener("pointercancel", endC);
 
     handleC.addEventListener("dblclick", () => {
-      localStorage.removeItem(PANEL_H_KEY);
+      preferences.removeItem(PANEL_H_KEY);
       document.documentElement.style.removeProperty("--panel-h");
       applySidebarWidth(SIDEBAR_DEFAULT_W, true);
     });

@@ -3,42 +3,26 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Fit Tool - Keep校园跑数据生成器</title>
+    <title>Fit Tool · 路线工作台</title>
     <link rel="icon" type="image/png" href="./favicon.png" />
-    <link
-      rel="stylesheet"
-      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
-      crossorigin=""
-    />
+    <link rel="stylesheet" href="./vendor/leaflet-1.9.4/leaflet.css" />
     <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./route-library.css" />
+    <link rel="stylesheet" href="./route-playback.css" />
+    <link rel="stylesheet" href="./activity-analysis.css" />
+    <link rel="stylesheet" href="./export-queue.css" />
   </head>
   <body>
     <div id="app">
-      <div class="sidebar">
-        <div class="form-group">
-          <label for="mapSource">地图源</label>
-          <select id="mapSource">
-            <option value="tianditu_vec">天地图 · 矢量（默认）</option>
-            <option value="tianditu_img">天地图 · 卫星影像</option>
-            <option value="tianditu_ter">天地图 · 地形</option>
-            <option value="osm">OpenStreetMap（备用）</option>
-            <option value="esri_sat">Esri · 世界影像</option>
-          </select>
-          <div class="token-row">
-            <input id="tkInput" type="text" placeholder="自定义天地图 Token（可选）" spellcheck="false" autocomplete="off">
-            <button id="saveTkBtn" type="button">保存</button>
-          </div>
-          <a class="token-link" href="https://map.tianditu.gov.cn/" target="_blank" rel="noopener noreferrer">没有 Token？去天地图官网注册申请 ↗</a>
-        </div>
+      <aside class="sidebar" aria-labelledby="workbenchTitle">
         <div class="panel-header" id="panelDragZone">
           <div class="panel-title">
-            <h1>Fit Tool</h1>
-            <p class="subtitle">Keep 校园跑数据生成器</p>
+            <h1 id="workbenchTitle">Fit Tool</h1>
+            <p class="subtitle">路线工作台</p>
           </div>
           <div class="panel-mode" id="panelMode" role="group" aria-label="面板模式">
-            <button type="button" class="mode-btn is-active" data-mode="docked">固定</button>
-            <button type="button" class="mode-btn" data-mode="free">移动</button>
+            <button type="button" class="mode-btn" data-mode="docked" aria-pressed="true">固定</button>
+            <button type="button" class="mode-btn" data-mode="free" aria-pressed="false">移动</button>
           </div>
           <button id="gripMove" class="grip-move" type="button" title="拖动移动面板，双击复位" aria-label="拖动移动面板，双击复位">
             <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
@@ -48,139 +32,292 @@
             </svg>
           </button>
         </div>
-        <div class="section-divider"></div>
-        <div class="form-group">
-          <label for="hrRest">静息心率</label>
-          <input id="hrRest" type="number" min="30" max="120" value="60" />
+        <div class="panel-scroll">
+          <section class="route-section" aria-labelledby="routeTitle">
+            <div class="section-heading">
+              <h2 id="routeTitle">当前路线</h2>
+              <span id="draftStatus" role="status"></span>
+              <button id="openLibrary" type="button" aria-haspopup="dialog">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18"/>
+                </svg>
+                路线库
+              </button>
+            </div>
+            <p id="draftWarning" role="alert" hidden></p>
+            <div class="route-stats">
+              <div class="route-stat total-stat">
+                <span class="stat-label">总距离</span>
+                <div class="stat-reading"><span id="distanceInfo">0.00</span><span class="stat-unit">km</span></div>
+              </div>
+              <div class="route-stat">
+                <span class="stat-label">轨迹点</span>
+                <div class="stat-reading"><span id="routePointCount">0</span></div>
+              </div>
+              <div class="route-stat lap-stat">
+                <label class="stat-label" for="lapCount">圈数</label>
+                <input id="lapCount" type="number" min="1" max="500" step="any" value="1" />
+              </div>
+            </div>
+            <div class="route-tools" role="group" aria-label="编辑轨迹">
+              <div class="history-tools">
+                <button id="undoPoint" type="button" aria-label="撤销" title="撤销 (Ctrl+Z)" disabled>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="m9 5-5 5 5 5M4 10h10a6 6 0 0 1 6 6v2"/></svg>
+                </button>
+                <button id="redoPoint" type="button" aria-label="重做" title="重做 (Ctrl+Y)" disabled>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="m15 5 5 5-5 5M20 10H10a6 6 0 0 0-6 6v2"/></svg>
+                </button>
+              </div>
+              <button id="editRouteBtn" type="button" aria-pressed="false" disabled>编辑点</button>
+              <button id="clearRoute" type="button" title="清空所有路段，可撤销" disabled>清空全部</button>
+              <button id="importRouteBtn" type="button">导入轨迹</button>
+              <button id="exportRouteBtn" type="button" disabled>导出 JSON</button>
+              <button id="exportGpxBtn" type="button" disabled>导出 GPX</button>
+              <input id="importFileInput" type="file" accept=".json,.gpx,application/json,application/gpx+xml" hidden />
+            </div>
+            <div id="routeSegmentGroup" class="route-detail form-group" hidden>
+              <label for="routeSegment">当前路段</label>
+              <select id="routeSegment" aria-describedby="routeSegmentNote"></select>
+              <small id="routeSegmentNote" class="field-note">里程、预览、FIT 和 JSON 使用当前路段。GPX 保留所有路段。</small>
+            </div>
+            <div id="routeEditControls" class="route-detail form-group" hidden>
+              <div class="route-edit-row">
+                <label for="routeEditPoint">起点号</label>
+                <input type="number" id="routeEditPoint" min="1" step="1" value="1" />
+                <label for="routeEditEnd">至</label>
+                <input type="number" id="routeEditEnd" aria-label="终点号" min="1" step="1" placeholder="点号" />
+              </div>
+              <div class="route-tools">
+                <button type="button" id="selectBox" aria-pressed="false">地图框选</button>
+                <button type="button" id="reverseRoute">反转路段</button>
+                <button type="button" id="deleteRoutePoint">删除当前点</button>
+              </div>
+              <output id="selectionReading" class="field-note" hidden></output>
+            </div>
+          </section>
+
+          <section class="settings-list" aria-labelledby="settingsTitle">
+            <h2 id="settingsTitle">生成设置</h2>
+            <details class="setting">
+              <summary>
+                <span class="setting-summary">
+                  <span>导出份数、时间和配速</span>
+                  <span id="scheduleReading" class="setting-reading"></span>
+                </span>
+              </summary>
+              <div class="setting-fields">
+                <div class="form-group">
+                  <label for="exportCount">导出份数</label>
+                  <input id="exportCount" type="number" min="1" value="1" />
+                </div>
+                <div class="form-group">
+                  <label for="dateMode">日期排列</label>
+                  <select id="dateMode">
+                    <option value="consecutive">按日期往下排</option>
+                    <option value="same-day" selected>当天生成多份</option>
+                    <option value="selected-date">按选择日期生成</option>
+                    <option value="selected-consecutive">从选择日期往下排</option>
+                  </select>
+                </div>
+                <div class="form-group" id="selectedDateGroup" style="display:none;">
+                  <label for="selectedDate">选择日期</label>
+                  <input id="selectedDate" type="date" />
+                </div>
+                <div class="form-group">
+                  <span class="field-label">随机时间区间（时刻）</span>
+                  <div class="field-pair">
+                    <input id="startTimeMin" aria-label="最早开始时间" type="time" value="06:00" />
+                    <span aria-hidden="true">～</span>
+                    <input id="startTimeMax" aria-label="最晚开始时间" type="time" value="08:00" />
+                  </div>
+                  <span class="field-note">跨午夜区间仍使用所选日期，不会自动跳到次日</span>
+                </div>
+                <div class="form-group">
+                  <span class="field-label">配速区间（分′秒″/km）</span>
+                  <div class="pace-range">
+                    <div class="pace-pair">
+                      <span aria-hidden="true">最快</span>
+                      <input id="paceFastMin" aria-label="最快配速分钟" type="number" min="0" step="1" value="8" />
+                      <span aria-hidden="true">′</span>
+                      <input id="paceFastSec" aria-label="最快配速秒数" type="number" min="0" max="59" step="1" value="0" />
+                      <span aria-hidden="true">″</span>
+                    </div>
+                    <div class="pace-pair">
+                      <span aria-hidden="true">最慢</span>
+                      <input id="paceSlowMin" aria-label="最慢配速分钟" type="number" min="0" step="1" value="9" />
+                      <span aria-hidden="true">′</span>
+                      <input id="paceSlowSec" aria-label="最慢配速秒数" type="number" min="0" max="59" step="1" value="36" />
+                      <span aria-hidden="true">″</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="form-group setting-action">
+                  <button id="rerollBtn" type="button">生成随机时间和配速</button>
+                  <span class="field-note">每份独立随机，按生成顺序展示，不排序</span>
+                </div>
+                <div id="exportTimes" class="export-times"></div>
+              </div>
+            </details>
+            <details class="setting">
+              <summary>跑步数据和文件选项</summary>
+              <div class="setting-fields">
+                <div class="profile-fields">
+                  <div class="form-group">
+                    <label for="hrRest">静息心率</label>
+                    <input id="hrRest" type="number" min="30" max="120" value="60" />
+                  </div>
+                  <div class="form-group">
+                    <label for="hrMax">最大心率</label>
+                    <input id="hrMax" type="number" min="100" max="220" value="180" />
+                  </div>
+                  <div class="form-group">
+                    <label for="weightInput">体重（kg）</label>
+                    <input id="weightInput" type="number" min="30" max="150" step="0.1" value="65">
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label for="smoothness">轨迹平滑度（0=原样折线，越大越平滑）</label>
+                  <div style="display:flex;gap:8px;align-items:center;">
+                    <input id="smoothness" type="range" min="0" max="20" step="1" value="0" style="flex:1;" />
+                    <input id="smoothnessNum" aria-label="轨迹平滑度数值" type="number" min="0" max="20" step="1" value="0" style="width:56px;text-align:center;" />
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label class="checkbox-label">
+                    <input id="shuffleOrder" type="checkbox" />
+                    <span>打乱文件编号顺序</span>
+                  </label>
+                </div>
+                <div class="form-group">
+                  <label class="checkbox-label">
+                    <input id="randomDistance" type="checkbox" />
+                    <span>随机增减公里数</span>
+                  </label>
+                </div>
+                <div class="form-group" id="distanceVariationGroup" style="display:none;">
+                  <label for="distanceVariation">变异幅度（%）</label>
+                  <input id="distanceVariation" type="number" min="1" max="50" step="1" value="5" />
+                </div>
+                <div class="form-group" id="minKmGroup" style="display:none;">
+                  <label for="minKm">最低公里数（km）</label>
+                  <input id="minKm" type="number" min="0" step="0.1" value="0" />
+                </div>
+                <div class="form-group" id="maxKmGroup" style="display:none;">
+                  <label for="maxKm">最高公里数（km，0=不限）</label>
+                  <input id="maxKm" type="number" min="0" step="0.1" value="0" />
+                </div>
+              </div>
+            </details>
+            <details class="setting" id="mapSettings">
+              <summary>地图和坐标</summary>
+              <div class="setting-fields">
+                <div class="form-group">
+                  <label for="mapSource">地图源</label>
+                  <select id="mapSource">
+                    <option value="osm">OpenStreetMap</option>
+                    <option value="tianditu_vec">天地图 · 矢量</option>
+                    <option value="tianditu_img">天地图 · 卫星影像</option>
+                    <option value="tianditu_ter">天地图 · 地形</option>
+                    <option value="esri_sat">Esri · 世界影像</option>
+                  </select>
+                  <div class="token-row">
+                    <input id="tkInput" aria-label="天地图 Token" type="password" placeholder="天地图 Token（可选）" spellcheck="false" autocomplete="off">
+                    <button id="saveTkBtn" type="button">保存</button>
+                  </div>
+                  <a class="token-link" href="https://map.tianditu.gov.cn/" target="_blank" rel="noopener noreferrer">没有 Token？去天地图官网注册申请 ↗</a>
+                </div>
+                <div class="form-group">
+                  <span class="field-label">地图坐标</span>
+                  <div class="field-pair">
+                    <input id="startLat" aria-label="纬度" type="number" step="any" placeholder="纬度" />
+                    <span aria-hidden="true">，</span>
+                    <input id="startLng" aria-label="经度" type="number" step="any" placeholder="经度" />
+                  </div>
+                  <button id="goToCoordBtn" type="button">定位到坐标</button>
+                </div>
+              </div>
+            </details>
+          </section>
+
+          <details class="setting preview-section" id="fitInspectionSection">
+            <summary>
+              <span class="setting-summary">
+                <span>FIT 文件检查与对比</span>
+                <span class="setting-reading" id="fitInspectionReading"></span>
+              </span>
+            </summary>
+            <div class="setting-fields">
+              <div class="inspection-actions">
+                <button type="button" id="inspectFitBtn">打开 FIT 文件</button>
+                <input type="file" id="fitInspectionInput" accept=".fit,application/vnd.ant.fit" hidden />
+                <button type="button" id="fitInspectionMap" hidden>在地图查看</button>
+              </div>
+              <p id="fitInspectionStatus" class="field-note inspection-note" role="status">选择一份活动文件，查看文件中记录的心率、时长和距离。</p>
+              <dl id="fitInspectionMetrics" class="inspection-metrics" hidden></dl>
+              <div id="fitInspectionChartPanel" class="preview-chart" hidden>
+                <h3>文件中的心率（bpm）</h3>
+                <canvas id="fitInspectionChart" role="img" aria-label="活动文件记录的心率随时间变化"></canvas>
+              </div>
+              <div class="form-group" id="fitInspectionCursorPanel" hidden>
+                <label for="fitInspectionCursor">采样位置</label>
+                <input type="range" id="fitInspectionCursor" min="0" max="0" value="0" />
+                <output for="fitInspectionCursor" id="fitInspectionCursorReading" class="field-note"></output>
+              </div>
+              <div id="activityAnalysis"></div>
+            </div>
+          </details>
+
+          <details class="setting preview-section" id="previewSection" hidden>
+            <summary>模拟曲线预览</summary>
+            <div class="setting-fields">
+              <dl class="inspection-metrics" id="previewEnergy" hidden>
+                <div><dt>主动消耗预估</dt><dd id="previewActiveCalories"></dd></div>
+                <div><dt>总消耗预估</dt><dd id="previewTotalCalories"></dd></div>
+              </dl>
+              <p id="previewEnergyNote" class="field-note inspection-note"></p>
+              <div id="playbackControls"></div>
+              <div class="preview-panel">
+                <div class="preview-chart">
+                  <h2>配速预览（min/km）</h2>
+                  <canvas id="paceChart" role="img" aria-label="配速随运动用时变化，单位为每公里分钟数"></canvas>
+                </div>
+                <div class="preview-chart">
+                  <h2>模拟心率（bpm）</h2>
+                  <canvas id="hrChart" role="img" aria-label="心率随运动用时变化，单位为每分钟心跳次数"></canvas>
+                </div>
+                <div class="preview-chart">
+                  <h2>步频预览（spm）</h2>
+                  <canvas id="cadenceChart" role="img" aria-label="步频随运动用时变化，单位为每分钟步数"></canvas>
+                </div>
+              </div>
+              <div id="liveInfo" class="live-info"></div>
+            </div>
+          </details>
         </div>
-        <div class="form-group">
-          <label for="hrMax">最大心率</label>
-          <input id="hrMax" type="number" min="100" max="220" value="180" />
-        </div>
-        <div class="form-group">
-          <label for="weightInput">体重（kg）</label>
-          <input id="weightInput" type="number" min="30" max="150" step="1" value="65"> <!-- ========== 新增：体重数据 ========== -->
-        </div>
-        <div class="form-group">
-          <label>起始坐标（可选）</label>
-          <div style="display:flex;gap:6px;align-items:center;">
-            <input id="startLat" type="number" step="any" placeholder="纬度" style="flex:1;">
-            <span style="color:#707072;">,</span>
-            <input id="startLng" type="number" step="any" placeholder="经度" style="flex:1;">
+
+        <footer class="panel-footer">
+          <div id="message" class="message" role="status"></div>
+          <div id="exportProgress" hidden></div>
+          <div class="primary-actions" role="group" aria-label="预览与生成">
+            <button id="previewBtn" type="button" disabled>预览曲线</button>
+            <button id="generateFit" type="button" disabled>生成 FIT</button>
           </div>
-          <button id="goToCoordBtn" type="button" style="font-size:12px;padding:6px 14px;margin-top:6px;">定位到坐标</button>
-        </div>
-        <div class="form-group">
-          <label for="lapCount">圈数（重复次数）</label>
-          <input id="lapCount" type="number" min="1" value="1" />
-        </div>
-        <div class="form-group">
-          <label for="exportCount">导出份数</label>
-          <input id="exportCount" type="number" min="1" value="1" />
-        </div>
-        <div class="form-group">
-          <label for="smoothness">轨迹平滑度（0=原样折线，越大越平滑）</label>
-          <div style="display:flex;gap:8px;align-items:center;">
-            <input id="smoothness" type="range" min="0" max="20" step="1" value="0" style="flex:1;" />
-            <input id="smoothnessNum" type="number" min="0" max="20" step="1" value="0" style="width:56px;text-align:center;" />
+        </footer>
+      </aside>
+
+      <main class="map-workspace" aria-labelledby="mapTitle">
+        <div class="map-header">
+          <div class="map-caption">
+            <h2 id="mapTitle">路线地图</h2>
+            <p id="mapHelp">点击地图放置起点，再点击连接路线。</p>
           </div>
+          <button id="getLocationBtn" type="button" title="尝试获取当前位置">当前位置</button>
         </div>
-        <div class="form-group">
-          <label class="checkbox-label">
-            <input id="shuffleOrder" type="checkbox" />
-            <span>打乱文件编号顺序</span>
-          </label>
-        </div>
-        <div class="form-group">
-          <label class="checkbox-label">
-            <input id="randomDistance" type="checkbox" />
-            <span>随机增减公里数</span>
-          </label>
-        </div>
-        <div class="form-group" id="distanceVariationGroup" style="display:none;">
-          <label for="distanceVariation">变异幅度（%）</label>
-          <input id="distanceVariation" type="number" min="1" max="50" step="1" value="5" />
-        </div>
-        <div class="form-group" id="minKmGroup" style="display:none;">
-          <label for="minKm">最低公里数（km）</label>
-          <input id="minKm" type="number" min="0" step="0.1" value="0" />
-        </div>
-        <div class="form-group" id="maxKmGroup" style="display:none;">
-          <label for="maxKm">最高公里数（km，0=不限）</label>
-          <input id="maxKm" type="number" min="0" step="0.1" value="0" />
-        </div>
-        <div class="form-group">
-          <label for="dateMode">日期排列</label>
-          <select id="dateMode">
-            <option value="consecutive">按日期往下排</option>
-            <option value="same-day" selected>当天生成多份</option>
-            <option value="selected-date">按选择日期生成</option>
-            <option value="selected-consecutive">从选择日期往下排</option>
-          </select>
-        </div>
-        <div class="form-group" id="selectedDateGroup" style="display:none;">
-          <label for="selectedDate">选择日期</label>
-          <input id="selectedDate" type="date" />
-        </div>
-        <div class="form-group">
-          <label>随机时间区间（时刻）</label>
-          <div style="display:flex;gap:6px;align-items:center;">
-            <input id="startTimeMin" type="time" value="06:00" style="flex:1;" />
-            <span style="color:#707072;font-size:12px;">~</span>
-            <input id="startTimeMax" type="time" value="08:00" style="flex:1;" />
-          </div>
-        </div>
-        <div class="form-group">
-          <label>配速区间（分′秒″/km）</label>
-          <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
-            <span style="font-size:11px;color:#707072;width:28px;">最快</span>
-            <input id="paceFastMin" type="number" min="0" step="1" value="8" style="width:42px;text-align:center;padding:6px 4px;" />
-            <span style="font-weight:700;color:#111;">′</span>
-            <input id="paceFastSec" type="number" min="0" max="59" step="1" value="0" style="width:42px;text-align:center;padding:6px 4px;" />
-            <span style="font-weight:700;color:#111;">″</span>
-            <span style="color:#707072;font-size:12px;margin:0 2px;">~</span>
-            <span style="font-size:11px;color:#707072;width:28px;">最慢</span>
-            <input id="paceSlowMin" type="number" min="0" step="1" value="9" style="width:42px;text-align:center;padding:6px 4px;" />
-            <span style="font-weight:700;color:#111;">′</span>
-            <input id="paceSlowSec" type="number" min="0" max="59" step="1" value="36" style="width:42px;text-align:center;padding:6px 4px;" />
-            <span style="font-weight:700;color:#111;">″</span>
-          </div>
-        </div>
-        <div class="form-group" style="flex-direction:row;align-items:center;gap:8px;">
-          <button id="rerollBtn" type="button" style="font-size:12px;padding:6px 14px;">生成随机时间和配速</button>
-          <span style="font-size:12px;color:#707072;">按上方区间重新随机所有份数</span>
-        </div>
-        <div id="exportTimes" class="export-times"></div>
-        <div id="distanceInfo" class="distance-info"></div>
-        <div class="form-group buttons">
-          <button id="getLocationBtn" type="button">尝试获取当前位置</button> <!-- ========== 新增：定位按钮 ========== -->
-          <button id="undoPoint" type="button">撤销上一步</button>
-          <button id="clearRoute" type="button">清除轨迹</button>
-          <button id="exportRouteBtn" type="button">导出轨迹</button>
-          <button id="importRouteBtn" type="button">导入轨迹</button>
-          <input id="importFileInput" type="file" accept=".json,application/json" style="display:none;" />
-          <button id="previewBtn" type="button">预览曲线</button>
-          <button id="generateFit" type="button">生成 FIT 文件</button>
-        </div>
-        <div id="message" class="message"></div>
-        <div class="preview-panel">
-          <div class="preview-chart">
-            <h2>配速预览（min/km）</h2>
-            <canvas id="paceChart"></canvas>
-          </div>
-          <div class="preview-chart">
-            <h2>心率预览（bpm）</h2>
-            <canvas id="hrChart"></canvas>
-          </div>
-          <div class="preview-chart">
-            <h2>步频预览（spm）</h2>
-            <canvas id="cadenceChart"></canvas>
-          </div>
-        </div>
-        <div id="liveInfo" class="live-info"></div>
-        <p class="tip">在右侧地图上点击绘制轨迹点，系统会自动连成路线。</p>
-      </div>
-      <div id="map"></div>
+        <div id="tileStatus" class="tile-status" role="status" hidden></div>
+        <div id="map" aria-label="路线绘制地图" aria-describedby="mapHelp"></div>
+        <div id="selectionSurface" hidden><div id="selectionBox" hidden></div></div>
+      </main>
+
       <div
         id="resizeHandle"
         class="resize-handle"
@@ -206,17 +343,10 @@
       ></div>
     </div>
 
-    <script
-      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
-      crossorigin=""
-    ></script>
-    <script
-      src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"
-      integrity="sha384-vsrfeLOOY6KuIYKDlmVH5UiBmgIdB1oEf7p01YgWHuqmOHfZr374+odEv96n9tNC"
-      crossorigin="anonymous"
-    ></script>
+    <dialog id="routeLibrary" aria-labelledby="libraryTitle"></dialog>
+    <script src="./vendor/leaflet-1.9.4/leaflet.js"></script>
+    <script src="./vendor/chart.js-4.4.7/chart.umd.js"></script>
     <script src="./jszip.min.js"></script>
-    <script src="./main.js"></script>
+    <script type="module" src="./main.js"></script>
   </body>
 </html>

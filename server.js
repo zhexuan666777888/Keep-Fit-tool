@@ -1,8 +1,11 @@
 import express from "express";
 import path from "path";
 import { exec } from "child_process";
+import { randomInt } from "node:crypto";
 import { fileURLToPath } from "url";
 import { Encoder, Profile } from "@garmin/fitsdk";
+import { inspectFit } from "./lib/fit-inspection.js";
+import { estimateRunningEnergy } from "./lib/running-energy.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,19 +14,24 @@ const app = express();
 app.use(express.json({ limit: "5mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
-function calcCalories(weightKg, distanceMeters, durationSeconds) {
-  // 跑步 ACSM 代谢公式：VO2 = 0.2*速度(m/min) + 3.5，单位 ml/kg/min
-  // 热量 = VO2 * 体重(kg) * 时长(min) / 1000(转L) * 5(kcal/L O2)
-  const speedMPerMin = (distanceMeters / durationSeconds) * 60;
-  const vo2 = 0.2 * speedMPerMin + 3.5;
-  const minutes = durationSeconds / 60;
-  return Math.round((vo2 * weightKg * minutes / 1000) * 5);
+function sampleRandom(seed) {
+  let state = seed;
+  return () => {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+    return state / 2 ** 32;
+  };
 }
 
 const MAX_POINTS = 20000;
 const MAX_EXPANDED_POINTS = 100000; // 轨迹点数 × 圈数 的展开上限
 const MAX_LAPS = 500;
 const MAX_DURATION_SEC = 24 * 60 * 60; // 单次活动时长上限：24 小时
+
+function coordinateNumber(value) {
+  if (typeof value === "number") return value;
+  if (typeof value === "string" && value.trim()) return Number(value);
+  return NaN;
+}
 
 function parseParams(body) {
   const {
@@ -42,15 +50,17 @@ function parseParams(body) {
   if (points.length > MAX_POINTS) {
     return { error: `轨迹点数过多（上限 ${MAX_POINTS} 个）` };
   }
+  const coordinates = [];
   for (const p of points) {
-    const lat = Number(p?.lat);
-    const lng = Number(p?.lng);
+    const lat = coordinateNumber(p?.lat);
+    const lng = coordinateNumber(p?.lng);
     if (
       !Number.isFinite(lat) || !Number.isFinite(lng) ||
       lat < -90 || lat > 90 || lng < -180 || lng > 180
     ) {
       return { error: "轨迹点包含无效的经纬度坐标" };
     }
+    coordinates.push({ lat, lng });
   }
 
   const startDate = new Date(startTime);
@@ -82,7 +92,7 @@ function parseParams(body) {
   }
   const closed = Boolean(isClosed);
 
-  return { startDate, points, pace, hrRestVal, hrMaxVal, laps, weight, isClosed: closed };
+  return { startDate, points: coordinates, pace, hrRestVal, hrMaxVal, laps, weight, isClosed: closed };
 }
 
 // 校验预估总时长（公里数 × 配速），超限返回错误信息
@@ -150,7 +160,7 @@ function computeDistances(allPoints) {
   return { distances, totalDist };
 }
 
-function buildTrack(basePoints, usedLaps, addNoise, isClosed = false) {
+function buildTrack(basePoints, usedLaps, random, isClosed = false) {
   // 仅在多圈或用户明确指定闭合环线时，才将首尾相连形成封闭回路；单圈开环跑保持原样
   const effectiveBase = (usedLaps > 1 || isClosed)
     ? buildClosedBasePoints(basePoints)
@@ -165,16 +175,16 @@ function buildTrack(basePoints, usedLaps, addNoise, isClosed = false) {
 
   for (let lapIndex = 0; lapIndex < fullLaps; lapIndex++) {
     let offsetLatMeters = 0, offsetLonMeters = 0;
-    if (addNoise && usedLaps > 1) {
-      const radiusMeters = 0.3 + Math.random() * 1.2;
-      const angle = Math.random() * Math.PI * 2;
+    if (usedLaps > 1) {
+      const radiusMeters = 0.3 + random() * 1.2;
+      const angle = random() * Math.PI * 2;
       offsetLatMeters = radiusMeters * Math.cos(angle);
       offsetLonMeters = radiusMeters * Math.sin(angle);
     }
     for (let i = 0; i < effectiveBase.length; i++) {
       if (lapIndex > 0 && i === 0 && allPoints.length > 0) continue;
       const p = effectiveBase[i];
-      if (addNoise && usedLaps > 1) {
+      if (usedLaps > 1) {
         allPoints.push(offsetPointMeters(p, offsetLatMeters, offsetLonMeters));
       } else {
         allPoints.push(p);
@@ -186,9 +196,9 @@ function buildTrack(basePoints, usedLaps, addNoise, isClosed = false) {
   if (remainderRatio > 0.001) {
     const targetFractionDist = totalDist * remainderRatio;
     let offsetLatMeters = 0, offsetLonMeters = 0;
-    if (addNoise && usedLaps > 1) {
-      const radiusMeters = 0.3 + Math.random() * 1.2;
-      const angle = Math.random() * Math.PI * 2;
+    if (usedLaps > 1) {
+      const radiusMeters = 0.3 + random() * 1.2;
+      const angle = random() * Math.PI * 2;
       offsetLatMeters = radiusMeters * Math.cos(angle);
       offsetLonMeters = radiusMeters * Math.sin(angle);
     }
@@ -196,7 +206,7 @@ function buildTrack(basePoints, usedLaps, addNoise, isClosed = false) {
       if (fullLaps > 0 && i === 0 && allPoints.length > 0) continue;
       if (distances[i] <= targetFractionDist) {
         const p = effectiveBase[i];
-        allPoints.push(addNoise ? offsetPointMeters(p, offsetLatMeters, offsetLonMeters) : p);
+        allPoints.push(offsetPointMeters(p, offsetLatMeters, offsetLonMeters));
       } else {
         const prevDist = distances[i - 1];
         const nextDist = distances[i];
@@ -208,7 +218,7 @@ function buildTrack(basePoints, usedLaps, addNoise, isClosed = false) {
           lat: p0.lat + ratio * (p1.lat - p0.lat),
           lng: p0.lng + ratio * (p1.lng - p0.lng)
         };
-        allPoints.push(addNoise ? offsetPointMeters(finalP, offsetLatMeters, offsetLonMeters) : finalP);
+        allPoints.push(offsetPointMeters(finalP, offsetLatMeters, offsetLonMeters));
         break;
       }
     }
@@ -247,16 +257,14 @@ function interpolatePositionAlongPath(allPoints, distances, distMeters) {
 }
 
 // ===== 1Hz 秒级拟真采样计算核心 =====
-function compute1HzSamples(allPoints, totalDist, paceSecondsPerKm, hrRestVal, hrMaxVal, weightKg) {
+function compute1HzSamples(allPoints, distances, totalDist, paceSecondsPerKm, hrRestVal, hrMaxVal, weightKg, random) {
   const totalDistanceKm = totalDist / 1000;
   const targetDurationSec = Math.max(2, Math.round(totalDistanceKm * paceSecondsPerKm));
   const avgSpeedTarget = totalDist / targetDurationSec;
 
-  const { distances } = computeDistances(allPoints);
-
   // 1. 生成每一秒的速度权重，带长周期体力起伏与微波动
-  const phase1 = Math.random() * Math.PI * 2;
-  const phase2 = Math.random() * Math.PI * 2;
+  const phase1 = random() * Math.PI * 2;
+  const phase2 = random() * Math.PI * 2;
   const rawSpeeds = new Float64Array(targetDurationSec);
   let speedSum = 0;
 
@@ -269,7 +277,7 @@ function compute1HzSamples(allPoints, totalDist, paceSecondsPerKm, hrRestVal, hr
     }
     const longWave = 0.03 * Math.sin(frac * Math.PI * 2 + phase1);
     const shortWave = 0.015 * Math.sin(frac * Math.PI * 8 + phase2);
-    const microNoise = (Math.random() - 0.5) * 0.02;
+    const microNoise = (random() - 0.5) * 0.02;
 
     const s = avgSpeedTarget * warmupFactor * (1 + longWave + shortWave + microNoise);
     rawSpeeds[t] = Math.max(0.5, s);
@@ -286,8 +294,8 @@ function compute1HzSamples(allPoints, totalDist, paceSecondsPerKm, hrRestVal, hr
   const samples = [];
   let cumDist = 0;
   let currentHr = hrRestVal + 15; // 刚开跑初始心率
-  const baseAlt = 16.5 + Math.random() * 5.0; // 真实基准海拔（米）
-  const altPhase = Math.random() * Math.PI * 2;
+  const baseAlt = 16.5 + random() * 5.0;
+  const altPhase = random() * Math.PI * 2;
 
   // GPS 滤波漂移状态（平滑随机游走，避免每秒剧烈突跳）
   let jitterLatMeters = 0;
@@ -302,8 +310,8 @@ function compute1HzSamples(allPoints, totalDist, paceSecondsPerKm, hrRestVal, hr
     const pos = interpolatePositionAlongPath(allPoints, distances, cumDist);
 
     // 叠加微弱的自然 GPS 漂移（±0.6米平滑游走）
-    jitterLatMeters = jitterLatMeters * 0.88 + (Math.random() - 0.5) * 0.25;
-    jitterLngMeters = jitterLngMeters * 0.88 + (Math.random() - 0.5) * 0.25;
+    jitterLatMeters = jitterLatMeters * 0.88 + (random() - 0.5) * 0.25;
+    jitterLngMeters = jitterLngMeters * 0.88 + (random() - 0.5) * 0.25;
     const jitteredPos = offsetPointMeters(pos, jitterLatMeters, jitterLngMeters);
 
     // 真实心率计算：前 90 秒从静息平滑爬升到有氧耐力心率区
@@ -315,12 +323,12 @@ function compute1HzSamples(allPoints, totalDist, paceSecondsPerKm, hrRestVal, hr
       hrTarget = (hrRestVal + 20) + (hrTarget - (hrRestVal + 20)) * warmupProgress;
     }
     currentHr += (hrTarget - currentHr) * 0.08;
-    const hrJitter = (Math.random() - 0.5) * 1.5;
+    const hrJitter = (random() - 0.5) * 1.5;
     const heartRate = Math.round(Math.min(hrMaxVal, Math.max(hrRestVal, currentHr + hrJitter)));
 
     // 步频 SPM：根据速度动态正相关，通常在 160 ~ 185 spm
     const baseCadence = 168 + (speed - 2.8) * 6.5;
-    const cadenceNoise = (Math.random() - 0.5) * 3;
+    const cadenceNoise = (random() - 0.5) * 3;
     const cadenceSpm = Math.round(Math.max(148, Math.min(196, baseCadence + cadenceNoise)));
     const cadenceRpm = Math.round(cadenceSpm / 2); // FIT 标准 RPM
 
@@ -329,16 +337,16 @@ function compute1HzSamples(allPoints, totalDist, paceSecondsPerKm, hrRestVal, hr
     const stepLengthMm = Math.round(Math.max(550, Math.min(1300, stepLengthMeters * 1000)));
 
     // 触地时间 stanceTime：210ms ~ 280ms
-    const stanceTimeMs = Math.round(Math.max(190, Math.min(290, 275 - speed * 18 + (Math.random() - 0.5) * 6)));
+    const stanceTimeMs = Math.round(Math.max(190, Math.min(290, 275 - speed * 18 + (random() - 0.5) * 6)));
 
     // 垂直振幅 verticalOscillation：70mm ~ 95mm
-    const vertOscMm = Math.round(Math.max(60, Math.min(105, 75 + speed * 3.2 + (Math.random() - 0.5) * 4)));
+    const vertOscMm = Math.round(Math.max(60, Math.min(105, 75 + speed * 3.2 + (random() - 0.5) * 4)));
 
     // 跑步功率 power (W)
     const powerW = Math.round(Math.max(100, Math.min(450, speed * weightKg * 1.05 + (cadenceSpm - 170) * 0.3)));
 
     // 平缓微起伏海拔（米）
-    const altitudeMeters = Number((baseAlt + 1.2 * Math.sin(frac * Math.PI * 3 + altPhase) + (Math.random() - 0.5) * 0.15).toFixed(1));
+    const altitudeMeters = Number((baseAlt + 1.2 * Math.sin(frac * Math.PI * 3 + altPhase) + (random() - 0.5) * 0.15).toFixed(1));
 
     samples.push({
       timeSec: t,
@@ -360,50 +368,66 @@ function compute1HzSamples(allPoints, totalDist, paceSecondsPerKm, hrRestVal, hr
   return { samples, totalDurationSec: targetDurationSec };
 }
 
+const fitBody = express.raw({ type: ["application/octet-stream", "application/vnd.ant.fit"], limit: "16mb" });
+app.post("/api/inspect-fit", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  fitBody(req, res, error => {
+    if (error?.type === "entity.too.large") {
+      return res.status(413).json({ error: "FIT 文件超过 16 MB" });
+    }
+    if (error || !Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: "请选择可读取的 FIT 文件" });
+    }
+    try {
+      return res.json(inspectFit(req.body));
+    } catch {
+      return res.status(422).json({ error: "无法读取这份 FIT 文件" });
+    }
+  });
+});
+
+function simulateActivity(body) {
+  const params = parseParams(body);
+  if (params.error) return params;
+  const { startDate, points, pace, hrRestVal, hrMaxVal, laps, weight, isClosed } = params;
+  const sampleSeed = body.sampleSeed ?? randomInt(2 ** 32);
+  if (!Number.isInteger(sampleSeed) || sampleSeed < 0 || sampleSeed >= 2 ** 32) {
+    return { error: "模拟参数无效，请重新预览" };
+  }
+  const random = sampleRandom(sampleSeed);
+  const allPoints = buildTrack(points, laps, random, isClosed);
+  const { totalDist, distances } = computeDistances(allPoints);
+  if (!(totalDist > 0)) return { error: "轨迹距离为 0，请绘制更长的路线" };
+  const durationError = checkDurationLimit(totalDist, pace);
+  if (durationError) return { error: durationError };
+  const { samples, totalDurationSec } = compute1HzSamples(
+    allPoints, distances, totalDist, pace, hrRestVal, hrMaxVal, weight, random
+  );
+  const energyEstimate = estimateRunningEnergy(pace, totalDurationSec, weight);
+  return { startDate, sampleSeed, totalDist, samples, totalDurationSec, energyEstimate };
+}
+
 app.post("/api/preview", (req, res) => {
   try {
-    const params = parseParams(req.body);
-    if (params.error) return res.status(400).json({ error: params.error });
-
-    const { startDate, points, pace, hrRestVal, hrMaxVal, laps, weight, isClosed } = params;
-
-    const allPoints = buildTrack(points, laps, false, isClosed);
-    const { totalDist } = computeDistances(allPoints);
-
-    if (totalDist === 0) {
-      return res.status(400).json({ error: "轨迹距离为 0，请绘制更长的路线" });
-    }
-
-    const durationError = checkDurationLimit(totalDist, pace);
-    if (durationError) return res.status(400).json({ error: durationError });
-
-    const { samples, totalDurationSec } = compute1HzSamples(
-      allPoints, totalDist, pace, hrRestVal, hrMaxVal, weight
-    );
-
-    const calories = calcCalories(weight, totalDist, totalDurationSec);
+    const activity = simulateActivity(req.body);
+    if (activity.error) return res.status(400).json({ error: activity.error });
+    const { sampleSeed, totalDist, samples, totalDurationSec, energyEstimate } = activity;
 
     // 针对前端图表做轻量抽样（最多返回 600 个点给图表，极大提升渲染速度与流畅度）
-    const stride = Math.max(1, Math.floor(samples.length / 600));
-    const previewSamples = [];
-    for (let i = 0; i < samples.length; i += stride) {
-      previewSamples.push({
-        ...samples[i],
-        cadence: samples[i].cadenceSpm
-      });
-    }
-    if (previewSamples[previewSamples.length - 1] !== samples[samples.length - 1]) {
-      previewSamples.push({
-        ...samples[samples.length - 1],
-        cadence: samples[samples.length - 1].cadenceSpm
-      });
-    }
+    const previewCount = Math.min(samples.length, 600);
+    const stride = (samples.length - 1) / Math.max(1, previewCount - 1);
+    const previewSamples = Array.from({ length: previewCount }, (_, index) => {
+      const sample = samples[Math.round(index * stride)];
+      return { ...sample, cadence: sample.cadenceSpm };
+    });
 
     return res.json({
       totalDistanceMeters: totalDist,
       totalDurationSec,
       samples: previewSamples,
-      calories
+      sampleSeed,
+      calories: energyEstimate?.totalCalories ?? null,
+      energyEstimate,
     });
   } catch (e) {
     console.error(e);
@@ -416,27 +440,11 @@ app.post("/api/generate-fit", (req, res) => {
     const variantRaw = Number(req.body?.variantIndex);
     const variant = Number.isFinite(variantRaw) && variantRaw > 0 ? Math.floor(variantRaw) : 1;
 
-    const params = parseParams(req.body);
-    if (params.error) return res.status(400).json({ error: params.error });
-
-    const { startDate, points, pace, hrRestVal, hrMaxVal, laps, weight, isClosed } = params;
-
-    const allPoints = buildTrack(points, laps, true, isClosed);
-    const { totalDist } = computeDistances(allPoints);
-
-    if (totalDist === 0) {
-      return res.status(400).json({ error: "轨迹距离为 0，请绘制更长的路线" });
-    }
-
-    const durationError = checkDurationLimit(totalDist, pace);
-    if (durationError) return res.status(400).json({ error: durationError });
-
-    // 生成标准的 1Hz 逐秒采样数据
-    const { samples, totalDurationSec } = compute1HzSamples(
-      allPoints, totalDist, pace, hrRestVal, hrMaxVal, weight
-    );
-
-    const calories = calcCalories(weight, totalDist, totalDurationSec);
+    const activity = simulateActivity(req.body);
+    if (activity.error) return res.status(400).json({ error: activity.error });
+    const { startDate, totalDist, samples, totalDurationSec, energyEstimate } = activity;
+    const energyFields = energyEstimate && energyEstimate.totalCalories < 65535
+      ? { totalCalories: energyEstimate.totalCalories } : {};
 
     // 汇总计算
     const cadenceRpmValues = samples.map(s => s.cadenceRpm);
@@ -468,6 +476,7 @@ app.post("/api/generate-fit", (req, res) => {
       timestamp: startDate,
       manufacturer: "development",
       product: 1,
+      productName: "Fit Tool Simulator",
       serialNumber: 1
     });
 
@@ -478,7 +487,7 @@ app.post("/api/generate-fit", (req, res) => {
       totalElapsedTime: totalDurationSec,
       totalTimerTime: totalDurationSec,
       totalDistance: totalDist,
-      totalCalories: calories,
+      ...energyFields,
       sport: "running",
       subSport: "generic",
       avgSpeed,
@@ -496,7 +505,7 @@ app.post("/api/generate-fit", (req, res) => {
       totalElapsedTime: totalDurationSec,
       totalTimerTime: totalDurationSec,
       totalDistance: totalDist,
-      totalCalories: calories,
+      ...energyFields,
       sport: "running",
       subSport: "generic",
       avgSpeed,
